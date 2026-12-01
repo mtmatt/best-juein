@@ -154,6 +154,12 @@ ENGLISH_MIN_COUNT = 2  # sightings before a learned English term becomes a candi
 SEEN_LIMIT = 5000  # remembered English occurrences in context, for dedup
 ENGLISH_LIMIT = 3000  # learned terms kept; past it, ones seen only once are dropped
 OCCURRENCE_PREFIX = 16  # characters before a term that identify its occurrence
+EXACT_TOP = 9  # candidates ranked exactly (one page); the rest by an upper bound
+# Each scoring round covers this many pages of bounded words: a forward pass
+# costs about the same for 1 word or 40, so fewer, larger rounds are faster.
+LOOKAHEAD = 2
+SWAP_COST = 1  # extra cost of a candidate found by swapping two adjacent keys
+CONTEXT_OVERLAP_MIN = 8  # shared characters needed to extend the LM context instead of re-priming
 TYPED_MEMORY = 20  # commits a typed term waits to be seen in context before it is forgotten
 
 
@@ -170,6 +176,19 @@ def is_traditional(word):
     except UnicodeEncodeError:
         return False
     return True
+
+
+def overlap(old, new):
+    """Length of the longest end of `old` that `new` starts with."""
+    for n in range(min(len(old), len(new)), 0, -1):
+        if old.endswith(new[:n]):
+            return n
+    return 0
+
+
+class HistoryEntry(collections.namedtuple("HistoryEntry", "text prev learned english")):
+    """One piece of the context: its text, the previous word before it, the
+    (word, prev) pairs it taught, and whether it counted an English term."""
 
 
 class PersonalModel:
@@ -276,7 +295,10 @@ class PersonalModel:
 
 class Engine:
     def __init__(self, personal, model_id="Qwen/Qwen3-0.6B-Base", use_lm=True,
-                 top_k=50, weights=(0.7, 0.1, 0.2), mlx_cache_mb=512):
+                 top_k=50, weights=(0.7, 0.1, 0.2), mlx_cache_mb=512,
+                 exact_top=EXACT_TOP, swaps=True):
+        """exact_top: how many leading candidates get exact LM scores (None:
+        all); swaps: also offer words found by swapping two adjacent keys."""
         self.occ = cs.load_occ(os.path.join(LEXICON, "phrase.occ"))
         self.readings = cs.load_readings(
             os.path.join(LEXICON, "BPMFMappings.txt"), os.path.join(LEXICON, "BPMFBase.txt")
@@ -284,6 +306,8 @@ class Engine:
         self.personal = personal
         self.top_k = top_k
         self.weights = weights
+        self.exact_top = exact_top
+        self.swaps = swaps
         # key0 (first symbol of each char) -> [(word, reading)], every lexicon
         # word in Traditional characters: a word with no corpus frequency still
         # shows, ranked low; simplified and rare forms never do.
@@ -296,11 +320,12 @@ class Engine:
         self.lm = ce.ContextLM(model_id, 64, mlx_cache_mb) if use_lm else None
         self.context = ""
         self.prev = None
-        # (text, prev_before, [(word, prev) learned]) per commit, for undo;
-        # bounded, as the daemon runs for days.
+        # One HistoryEntry per piece of context since the last re-prime, for
+        # undo; bounded, as the daemon runs for days.
         self.history = collections.deque(maxlen=50)
         self.pieces = {}  # composed candidate -> the lexicon words it joins
-        self._lm_scores = {}
+        self._lm_scores = {}  # word -> exact log P(word | context)
+        self._lm_bounds = {}  # word -> upper bound of it, until scored exactly
         self._matches = {}
         # Terms counted when typed, with the commit number they were typed at,
         # whose occurrence the text before the cursor has not shown yet: that
@@ -370,7 +395,8 @@ class Engine:
         """{candidate: cost} over every way to split the symbols into characters.
 
         Cost = the split's cost (see segmentations) + 1 if a symbol had to be
-        skipped to match; lower cost ranks first, the LM orders within a cost.
+        skipped to match, + SWAP_COST if two adjacent keys had to be swapped;
+        lower cost ranks first, the LM orders within a cost.
         """
         found = {}
         self.pieces = {}  # only the latest ranking's joins can be committed
@@ -385,6 +411,18 @@ class Engine:
                 if split_cost + q < found.get(text, 99):
                     found[text] = split_cost + q
                     self.pieces[text] = pieces
+        # Two adjacent keys typed in the wrong order (ㄧㄐ for ㄐㄧ, ㄇ˙ㄣ for
+        # ㄇㄣ˙, ㄇㄨ for ㄨㄇ): words matching the swapped keys, one tier down.
+        if self.swaps:
+            for i in range(len(symbols) - 1):
+                if symbols[i] == symbols[i + 1]:
+                    continue
+                swapped = symbols[:i] + [symbols[i + 1], symbols[i]] + symbols[i + 2:]
+                for groups, split_cost in segmentations(swapped):
+                    for word, q, _ in self._match(groups):
+                        cost = split_cost + q + SWAP_COST
+                        if cost < found.get(word, 99):
+                            found[word] = cost
         # The same keys read as letters: one of the user's English terms. A
         # term of 3+ letters goes first (a Chinese abbreviation rarely spells
         # one); a 2-letter one (md) competes at the best cost and the LM decides.
@@ -409,41 +447,90 @@ class Engine:
             key=lambda w: (cands[w], -uni[w], -self.occ.get(w, 0), w),
         )
         scored = order[: self.top_k] + [w for w in order[self.top_k:] if uni[w] > 0] + composed
-        t1 = time.perf_counter()
-        need = [w for w in scored if w not in self._lm_scores]
-        if need and self.lm:
-            self._lm_scores.update(zip(need, self.lm.score(need)))
-        t2 = time.perf_counter()
+        scored_set = set(scored)
+        lm_ms = 0.0
+        if self.lm:
+            t = time.perf_counter()
+            fresh = [w for w in scored if w not in self._lm_scores and w not in self._lm_bounds]
+            if fresh:
+                firsts, lengths = self.lm.first_token(fresh)
+                for w, lp, n in zip(fresh, firsts, lengths):
+                    (self._lm_scores if n == 1 else self._lm_bounds)[w] = lp
+            lm_ms += time.perf_counter() - t
 
         a, b, c = self.weights
         total = self.personal.total
         prev_n = uni[self.prev] if self.prev else 0
-        scored_set = set(scored)
 
         def key(w):
             # Typed-in-order matches first; within them the LM mixture, then
-            # the rest by frequency.
+            # the rest by frequency. A word not scored exactly yet uses the
+            # upper bound of its LM score.
             freq = math.log(self.occ.get(w, 0) or 0.5)
             if not self.lm or w not in scored_set:
                 return (-cands[w], 0, uni[w], freq)
-            p = a * math.exp(self._lm_scores[w])
+            lp = self._lm_scores.get(w)
+            if lp is None:
+                lp = self._lm_bounds[w]
+            p = a * math.exp(lp)
             if total:
                 p += b * uni[w] / total
             if prev_n:
                 p += c * self.personal.bi[(self.prev, w)] / prev_n
             return (-cands[w], 1, math.log(p), freq)
 
+        # Branch and bound: score exactly only the words that can reach the
+        # first `exact_top` places. An exact score never exceeds its bound, so
+        # once those places all hold exact scores no other word can overtake
+        # them: the first page is exactly what scoring everything gives (up to
+        # bf16 noise between batches). Places past it keep the bound order.
+        # Round 1 scores the bounded words among the first LOOKAHEAD pages.
+        # Round 2, if still needed, scores every bounded word whose bound
+        # reaches the `exact_top`-th best fixed (exact or unscored) key: none
+        # below it can enter the page, so two rounds always suffice, and each
+        # round is one forward pass per token level whatever its size.
+        def score_now(words):
+            nonlocal lm_ms
+            t = time.perf_counter()
+            for w, lp in zip(words, self.lm.score_tree(words)):
+                self._lm_scores[w] = lp
+                del self._lm_bounds[w]
+            lm_ms += time.perf_counter() - t
+
         ranked = sorted(cands, key=key, reverse=True)
+        top = len(ranked) if self.exact_top is None else self.exact_top
+        for round_ in (1, 2):
+            if not any(w in self._lm_bounds for w in ranked[:top]):
+                break
+            if round_ == 1:
+                look = ranked[: LOOKAHEAD * top]
+                score_now([w for w in look if w in self._lm_bounds])
+            else:
+                fixed = [key(w) for w in ranked if w not in self._lm_bounds]
+                floor = fixed[top - 1] if len(fixed) >= top else None
+                score_now([w for w in ranked if w in self._lm_bounds
+                           and (floor is None or key(w) >= floor)])
+            ranked = sorted(cands, key=key, reverse=True)
         t3 = time.perf_counter()
         ms = lambda x: 1000 * x  # noqa: E731
-        return ranked, {"total": ms(t3 - t0), "lm": ms(t2 - t1), "scored": len(scored)}
+        return ranked, {"total": ms(t3 - t0), "lm": ms(lm_ms), "scored": len(scored)}
 
     # ------------------------------------------------------------ commits
 
-    def _append_context(self, text):
-        self._commits += 1
-        self.context += text
+    def _forget_scores(self):
+        """The context changed: every LM score and bound is stale."""
         self._lm_scores.clear()
+        self._lm_bounds.clear()
+
+    def _append_context(self, text):
+        """A commit's text joins the context (and counts as a commit)."""
+        self._commits += 1
+        self._extend_context(text)
+
+    def _extend_context(self, text):
+        """Text joins the context: the LM is fed it, or re-primed past the cap."""
+        self.context += text
+        self._forget_scores()
         if not self.lm:
             return
         if len(self.context) > MAX_CONTEXT_CHARS:
@@ -453,9 +540,12 @@ class Engine:
             self.lm.feed(text)
 
     def observe_english(self, word):
-        """The user typed an English term (Shift+letter, or picked a candidate)."""
-        if self.personal.learn_english(word):
-            self._typed_unseen[word].append(self._commits)
+        """The user typed an English term (Shift+letter, or picked a candidate).
+        Returns whether it counted (stopwords and non-words do not)."""
+        if not self.personal.learn_english(word):
+            return False
+        self._typed_unseen[word].append(self._commits)
+        return True
 
     def _take_typed(self, word):
         """True if `word` was typed recently and not yet seen in context; consumes it."""
@@ -491,64 +581,84 @@ class Engine:
             if not self._take_typed(word):
                 self.personal.learn_english(word)
 
+    # self.history holds one HistoryEntry per piece of context since the last
+    # re-prime, newest last, so undo() can take back the latest commit.
+
     def commit(self, word):
         """Commit a candidate: it becomes context, and its words are learned."""
         learned = []
         pieces = (word,) if word in self.readings else self.pieces.get(word, (word,))
-        if ENGLISH_WORD.fullmatch(word):
-            self.observe_english(word)
+        english = bool(ENGLISH_WORD.fullmatch(word)) and self.observe_english(word)
         for piece in pieces:
             self.personal.learn(piece, self.prev)
             learned.append((piece, self.prev))
             self.prev = piece
-        self.history.append((word, learned[0][1], learned))
+        self.history.append(HistoryEntry(word, learned[0][1], learned, english))
         self._matches.clear()  # frequency order within matches changed
         self._append_context(word)
+
+    def commit_english(self, word):
+        """Commit an English word typed outside the candidates (Shift+letter)."""
+        english = self.observe_english(word)
+        self.history.append(HistoryEntry(word, self.prev, [], english))
+        self.prev = None
+        self._append_context(word)
+
+    def commit_text(self, text):
+        """Commit raw text (punctuation): context only, not learned."""
+        self.history.append(HistoryEntry(text, self.prev, [], False))
+        self.prev = None
+        self._append_context(text)
 
     def set_context(self, text):
         """Align the LM's context with the text before the cursor in the app.
 
-        No-op when it already ends that way (our own commits); otherwise the
-        LM is re-primed. The previous word is kept only if the text still ends
-        with it.
+        No-op when it already ends that way (our own commits). When it is our
+        context plus more (a space or English typed past the input method),
+        only the addition is fed; otherwise the LM is re-primed. The previous
+        word is kept only if the text still ends with it.
         """
         text = text[-CLIENT_CONTEXT_CHARS:]
         if self.context.endswith(text) and (text or not self.context):
             return
+        shared = overlap(self.context, text)
+        if text and shared >= min(len(text), CONTEXT_OVERLAP_MIN):
+            self.prev = None  # something now sits between the last word and the next
+            self.history.append(HistoryEntry(text[shared:], None, [], False))
+            self._extend_context(text[shared:])
+            return
         self.context = text
-        self._lm_scores.clear()
+        self.history.clear()  # it no longer lines up with the context
+        self._forget_scores()
         if self.prev and not text.endswith(self.prev):
             self.prev = None
         if self.lm:
             self.lm.reset(text)
 
-    def commit_text(self, text):
-        """Commit raw text (punctuation, English): context only, not learned."""
-        self.history.append((text, self.prev, []))
-        self.prev = None
-        self._append_context(text)
+    def _unlearn(self, entry):
+        for piece, piece_prev in reversed(entry.learned):
+            self.personal.learn(piece, piece_prev, sign=-1)
+        if entry.english:
+            self.personal.learn_english(entry.text, sign=-1)
+            typed = self._typed_unseen.get(entry.text)
+            if typed:
+                typed.pop()
+                if not typed:
+                    del self._typed_unseen[entry.text]
 
     def undo(self):
         """Take back the last commit, and what it taught."""
         if not self.history:
             return None
-        text, prev, learned = self.history.pop()
-        for piece, piece_prev in reversed(learned):
-            self.personal.learn(piece, piece_prev, sign=-1)
-        if learned and ENGLISH_WORD.fullmatch(text):
-            self.personal.learn_english(text, sign=-1)
-            typed = self._typed_unseen.get(text)
-            if typed:
-                typed.pop()
-                if not typed:
-                    del self._typed_unseen[text]
-        self.prev = prev
-        self.context = self.context[: len(self.context) - len(text)]
-        self._lm_scores.clear()
+        entry = self.history.pop()
+        self._unlearn(entry)
+        self.prev = entry.prev
+        self.context = self.context[: max(0, len(self.context) - len(entry.text))]
+        self._forget_scores()
         self._matches.clear()
         if self.lm:
             self.lm.reset(self.context[-CLIENT_CONTEXT_CHARS:])
-        return text
+        return entry.text
 
 
 def load_personal(path=PERSONAL, messages=MESSAGES, readings=None, occ=None):

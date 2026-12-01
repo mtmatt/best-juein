@@ -197,6 +197,62 @@ class ContextLM:
             out.append(kc)
         return out
 
+    def _select_rows(self, cache, rows):
+        """A batch cache holding, in order, the given rows of `cache`."""
+        from mlx_lm.models.cache import KVCache
+
+        mx = self.mx
+        out = []
+        for c in cache:
+            keys, values, offset = c.state
+            kc = KVCache()
+            kc.state = (
+                mx.take(keys[..., :offset, :], rows, axis=0),
+                mx.take(values[..., :offset, :], rows, axis=0),
+                offset,
+            )
+            out.append(kc)
+        return out
+
+    def score_tree(self, phrases):
+        """score(), computed over a trie of the phrases' tokens.
+
+        Phrases sharing a token prefix (可能, 可逆) share its forward pass: each
+        level feeds one token per distinct prefix, so the context is copied
+        once per prefix instead of once per phrase, and nothing is padded.
+        """
+        mx = self.mx
+        seqs = [self.encode(p) for p in phrases]
+        scores = self.last_logprobs[mx.array([s[0] for s in seqs])].tolist()
+        prefixes = sorted({tuple(s[:1]) for s in seqs if len(s) > 1})
+        cache = self._expanded_cache(len(prefixes)) if prefixes else None
+        depth = 1
+        while prefixes:
+            row = {p: i for i, p in enumerate(prefixes)}
+            h = self.model.model(mx.array([[p[-1]] for p in prefixes]), cache=cache)
+            lp = self._log_softmax(self._head(h[:, 0, :]))  # one row per prefix
+            need = [(i, row[tuple(s[:depth])], s[depth]) for i, s in enumerate(seqs) if len(s) > depth]
+            got = lp[mx.array([r for _, r, _ in need]), mx.array([t for _, _, t in need])].tolist()
+            for (i, _, _), value in zip(need, got):
+                scores[i] += value
+            longer = sorted({tuple(s[: depth + 1]) for s in seqs if len(s) > depth + 1})
+            if longer:
+                cache = self._select_rows(cache, mx.array([row[p[:-1]] for p in longer]))
+            prefixes = longer
+            depth += 1
+        return scores
+
+    def first_token(self, phrases):
+        """(log P(first token | context), token count) for each phrase.
+
+        Free once the context is fed: the first token's log-probability is
+        exact for a one-token phrase and an upper bound of score() for longer
+        ones, since each further token only lowers it.
+        """
+        seqs = [self.encode(p) for p in phrases]
+        firsts = self.last_logprobs[self.mx.array([s[0] for s in seqs])].tolist()
+        return firsts, [len(s) for s in seqs]
+
     def score(self, phrases):
         """log P(phrase | context) for each phrase (sum over its tokens)."""
         mx = self.mx

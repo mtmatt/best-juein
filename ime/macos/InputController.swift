@@ -125,7 +125,14 @@ final class BestJueinInputController: IMKInputController {
         // Shift+letter starts an English word: it and the letters after it stay
         // English until a space, punctuation or Enter (Rust, DMA, Qwen3).
         if flags.contains(.shift), chars.count == 1, chars.first!.isASCII, chars.first!.isLetter {
-            if composing { commit(.highlighted, client: client, strict: false) }
+            if composing {
+                // The engine already holds the word just committed; the app
+                // may not show it yet, so its text would be out of date.
+                commit(.highlighted, client: client, strict: false)
+                context = nil
+            } else {
+                context = textBeforeCursor(client)
+            }
             markEnglish(chars, client: client)
             return true
         }
@@ -226,8 +233,9 @@ final class BestJueinInputController: IMKInputController {
         guard let word = english else { return }
         english = nil
         insert(word, client: client)
-        EngineClient.shared.send(["op": "observe_english", "word": word])
-        EngineClient.shared.send(["op": "commit_text", "text": word])
+        EngineClient.shared.send([
+            "op": "commit_english", "word": word, "context": context ?? NSNull(),
+        ])
     }
 
     /// Ends whatever is being typed: the Zhuyin word or the English one.
@@ -318,8 +326,9 @@ final class BestJueinInputController: IMKInputController {
             "mode": "ime", "keys": keys, "symbols": text, "rank": index + 1,
             "candidates": total, "ms": lastMs,
         ]
-        EngineClient.shared.send(
-            ["op": "commit", "word": word, "context": context ?? NSNull(), "log": log])
+        EngineClient.shared.send([
+            "op": "commit", "word": word, "context": context ?? NSNull(), "log": log,
+        ])
         clear()
     }
 
