@@ -430,6 +430,23 @@ class PersonalModel:
                     prev = None
 
 
+def load_lm(model_id="Qwen/Qwen3-0.6B-Base", mlx_cache_mb=512):
+    """The context LM, from the local Hugging Face cache without asking the
+    network whether it changed (about 1 s faster, and works offline); online
+    only when it is not cached yet."""
+    import huggingface_hub.constants as hub
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    hub.HF_HUB_OFFLINE = True  # read at import time; set it for this process too
+    try:
+        return ce.ContextLM(model_id, 64, mlx_cache_mb)
+    except LocalEntryNotFoundError:  # not in the cache: fetch it once
+        os.environ.pop("HF_HUB_OFFLINE", None)
+        hub.HF_HUB_OFFLINE = False
+        return ce.ContextLM(model_id, 64, mlx_cache_mb)
+
+
 class Engine:
     def __init__(self, personal, model_id="Qwen/Qwen3-0.6B-Base", use_lm=True,
                  top_k=50, weights=(0.7, 0.1, 0.2), mlx_cache_mb=512,
@@ -454,7 +471,7 @@ class Engine:
                 continue
             for r in rs:
                 self.index[tuple(s[0] for s in r)].append((word, r))
-        self.lm = ce.ContextLM(model_id, 64, mlx_cache_mb) if use_lm else None
+        self.lm = load_lm(model_id, mlx_cache_mb) if use_lm else None
         self.context = ""
         self.prev = None
         # One HistoryEntry per piece of context since the last re-prime, for
@@ -473,6 +490,12 @@ class Engine:
         self.english = load_english(MESSAGES)
         if self.lm:
             self.lm.reset("")
+
+    def attach_lm(self, lm):
+        """Start ranking with `lm` (loaded after the engine started serving)."""
+        self.lm = lm
+        self._forget_scores()
+        lm.reset(self.context[-CLIENT_CONTEXT_CHARS:])
 
     # ------------------------------------------------------------ candidates
 

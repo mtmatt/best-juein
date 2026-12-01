@@ -38,6 +38,19 @@ After a rebuild, replace the copy and restart the input method:
 pkill -x Shouma; rm -rf ~/Library/Input\ Methods/Shouma.app && cp -R ime/macos/build/Shouma.app ~/Library/Input\ Methods/
 ```
 
+## Start the daemon at login (optional)
+
+```bash
+ime/agent.sh install
+```
+
+installs a launchd agent (`~/Library/LaunchAgents/org.bestjuein.engine.plist`)
+that starts the ranking daemon at login and again if it crashes, so it is
+ready before the first keystroke; `ime/agent.sh uninstall` removes it. Without
+it the input method starts the daemon on first use. Either way the daemon
+answers about half a second after starting, ranking by frequency until the
+LM has loaded (about a second more); `server.log` records each step's time.
+
 ## Keys
 
 | Key                      | Composing                          | Not composing                                                                                               |

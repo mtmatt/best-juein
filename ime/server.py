@@ -120,6 +120,10 @@ def main():
         "--personal", help="personal counts JSON (default: as configured, see ime/sync.py)"
     )
     args = ap.parse_args()
+    started = time.monotonic()
+
+    def log(message):
+        print(f"[{time.strftime('%H:%M:%S')} +{time.monotonic() - started:4.1f}s] {message}", flush=True)
 
     # Everything this daemon writes (personal counts, log, socket) holds what
     # the user typed: readable by this user only.
@@ -138,7 +142,7 @@ def main():
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        print(f"[{time.strftime('%H:%M:%S')}] another daemon is running; exiting", flush=True)
+        log("another daemon is running; exiting")
         return
     lock.seek(0)
     lock.truncate()
@@ -148,16 +152,19 @@ def main():
         probe = socket.socket(socket.AF_UNIX)
         try:
             probe.connect(args.socket)
-            print(f"[{time.strftime('%H:%M:%S')}] socket already served; exiting", flush=True)
+            log("socket already served; exiting")
             return
         except OSError:
             os.unlink(args.socket)  # stale, from a previous run
         finally:
             probe.close()
 
-    print(f"[{time.strftime('%H:%M:%S')}] loading engine…", flush=True)
+    log("loading personal counts…")
     personal = eg.load_personal(path=args.personal)
-    engine = eg.Engine(personal, use_lm=not args.no_lm)
+    log(f"personal counts: {personal.path}; loading the lexicon…")
+    # Serve as soon as the lexicon is in: frequency ranking first, the LM's
+    # once it has loaded (in the background, a second or two later).
+    engine = eg.Engine(personal, use_lm=False)
     service = Service(engine, None if args.no_log else LOG)
 
     server = Server(args.socket, Handler)
@@ -168,9 +175,21 @@ def main():
             personal.save()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
+    def load_and_attach_lm():
+        try:
+            lm = eg.load_lm()
+        except Exception as exc:  # keep serving with frequency ranking
+            log(f"the LM did not load ({exc!r}); ranking by frequency only")
+            return
+        with service.lock:
+            engine.attach_lm(lm)
+        log("LM loaded: full ranking")
+
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    print(f"[{time.strftime('%H:%M:%S')}] listening on {args.socket}", flush=True)
+    log(f"listening on {args.socket}")
+    if not args.no_lm:
+        threading.Thread(target=load_and_attach_lm, daemon=True).start()
     try:
         server.serve_forever()
     finally:
@@ -178,7 +197,7 @@ def main():
         server.server_close()
         if os.path.exists(args.socket):
             os.unlink(args.socket)
-        print(f"[{time.strftime('%H:%M:%S')}] stopped; personal counts saved", flush=True)
+        log("stopped; personal counts saved")
 
 
 if __name__ == "__main__":
