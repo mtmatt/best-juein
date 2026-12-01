@@ -110,6 +110,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    os.umask(0o077)  # the output holds the user's own messages: owner-only
 
     seen = {}
     counts = {"history": 0, "transcripts": 0}
@@ -129,7 +130,7 @@ def main():
                 seen[text] = ts
 
     rows = sorted(seen.items(), key=lambda kv: kv[1])
-    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), mode=0o700, exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         for text, ts in rows:
             f.write(json.dumps({"ts": ts, "text": text}, ensure_ascii=False) + "\n")

@@ -334,6 +334,7 @@ def main():
     ap.add_argument("--no-lm", action="store_true", help="rank by frequency only (fast start)")
     args = ap.parse_args()
 
+    os.umask(0o077)  # personal counts and the key log are owner-only
     locale.setlocale(locale.LC_ALL, "")
     os.environ.setdefault("ESCDELAY", "25")
     print("載入詞庫、個人詞頻與語言模型…", flush=True)
