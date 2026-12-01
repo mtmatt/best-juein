@@ -15,10 +15,10 @@ import AppKit
 let points = NSSize(width: 16, height: 16)
 
 func drawIcon(in rect: NSRect) {
-    let inset = rect.height * 0.03
-    let radius = rect.height * 0.22
-    let box = NSBezierPath(
-        roundedRect: rect.insetBy(dx: inset, dy: inset), xRadius: radius, yRadius: radius)
+    // The full 16 pt height, with the corner radius of the system's own boxes
+    // (注, A: about 23% of their height, measured from a menu screenshot).
+    let radius = rect.height * 0.23
+    let box = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
     NSColor.black.setFill()
     box.fill()
     let glyph = "首" as NSString
