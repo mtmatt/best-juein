@@ -1,15 +1,18 @@
 import AppKit
 
-// Draws the input-source icon in the style of the system's "ABC" one: a
-// filled rounded rectangle with 「首」 knocked out of it. It is a template image,
-// so macOS tints it for the menu bar in light and dark mode.
+// Draws the input method's icon: a filled rounded square with 「首」 knocked
+// out of it, as a template image that macOS tints for light and dark mode.
+// The input menu draws a third-party icon file in a 16×16 pt slot and squeezes
+// a wider one to fit (measured: a 23×16 icon's glyph was squeezed to about
+// 0.65 of its width). Apple's wider boxes, like 注 (22×16), are drawn by the system from
+// TISIconLabels instead, so a square icon is the closest match.
 //
 // Usage: swift make_icon.swift icon.tiff [preview.png]
-// The TIFF carries 1x and 2x bitmaps of a 21×16 pt icon, about as wide as the
-// system's own "A" box. The optional PNG shows it at 8x as the menu bar would
-// draw it, on dark and light.
+// The TIFF carries 1x and 2x bitmaps of a 16×16 pt icon, the size of Apple's
+// own (TCIM's zhuyin.tiff). The optional PNG shows it at 8x as the menu bar
+// would draw it, on dark and light.
 
-let points = NSSize(width: 21, height: 16)
+let points = NSSize(width: 16, height: 16)
 
 func drawIcon(in rect: NSRect) {
     let inset = rect.height * 0.03

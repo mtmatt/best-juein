@@ -19,6 +19,9 @@ swiftc -O -swift-version 5 -target arm64-apple-macos13.0 \
 sed -e "s|__PYTHON__|$ROOT/.venv/bin/python|" \
     -e "s|__SERVER__|$ROOT/ime/server.py|" \
     "$HERE/Info.plist" > "$APP/Contents/Info.plist"
+# A new build number each build: macOS caches an input method's icon per
+# version, and would otherwise keep showing the old one.
+plutil -replace CFBundleVersion -string "$(date +%Y%m%d%H%M%S)" "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
 swift "$HERE/make_icon.swift" "$APP/Contents/Resources/icon.tiff"
