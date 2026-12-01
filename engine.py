@@ -157,6 +157,21 @@ OCCURRENCE_PREFIX = 16  # characters before a term that identify its occurrence
 TYPED_MEMORY = 20  # commits a typed term waits to be seen in context before it is forgotten
 
 
+def is_traditional(word):
+    """True if every character is in Big5 as used on Taiwanese systems (cp950).
+
+    It leaves out simplified forms (会 没 个 们) and rare extension
+    characters (䂺) while keeping characters Traditional text also uses (后
+    台 里 干, and cp950's 裏 恒 碁); a few Traditional variants outside it
+    (峯 堃) are lost too.
+    """
+    try:
+        word.encode("cp950")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 class PersonalModel:
     """Counts of what the user wrote: Chinese words (unigram, bigram) and English terms.
 
@@ -270,9 +285,12 @@ class Engine:
         self.top_k = top_k
         self.weights = weights
         # key0 (first symbol of each char) -> [(word, reading)], every lexicon
-        # word: a word with no corpus frequency still shows, ranked low.
+        # word in Traditional characters: a word with no corpus frequency still
+        # shows, ranked low; simplified and rare forms never do.
         self.index = collections.defaultdict(list)
         for word, rs in self.readings.items():
+            if not is_traditional(word):
+                continue
             for r in rs:
                 self.index[tuple(s[0] for s in r)].append((word, r))
         self.lm = ce.ContextLM(model_id, 64, mlx_cache_mb) if use_lm else None
