@@ -66,6 +66,26 @@ count, however they were typed. A
 learned term becomes a candidate on its second sighting; one of 3+ letters is
 then ranked first.
 
+## Sharing counts between machines
+
+With the input method on two Macs, put the personal counts in a folder both
+sync (iCloud Drive, for example):
+
+```bash
+.venv/bin/python ime/sync.py enable ~/Library/Mobile\ Documents/com~apple~CloudDocs/BestJuein
+```
+
+Each machine then writes only its own `model-<machine>.json` there and adds
+up all the others', so nothing is overwritten; another machine's learning
+shows within about 20 commits. `ime/sync.py status` lists the machines' files,
+`ime/sync.py disable` brings this machine's counts back to
+`data/personal/model.json`. The folder holds what you typed: choose one only
+you can read. In iCloud Drive, set the folder to Keep Downloaded; if iCloud
+evicts this machine's file anyway, the daemon stops instead of starting empty.
+If both Macs already learned from the same `data/personal/messages.jsonl`,
+enable sync on one with its counts and start the other from an empty
+`model.json` (move it away first), or those messages count twice.
+
 ## Uninstall
 
 Remove it from Input Sources, then:

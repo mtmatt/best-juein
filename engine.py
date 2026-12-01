@@ -25,9 +25,12 @@ import json
 import math
 import os
 import re
+import socket
 import statistics
+import subprocess
 import sys
 import time
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import collision_stats as cs  # noqa: E402
@@ -36,6 +39,8 @@ import context_eval as ce  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 LEXICON = os.path.join(HERE, "data", "mcbopomofo")
 PERSONAL = os.path.join(HERE, "data", "personal", "model.json")
+SUPPORT = os.path.expanduser("~/Library/Application Support/BestJuein")
+CONFIG = os.path.join(SUPPORT, "config.json")  # {"sync_dir": "..."} when syncing
 MESSAGES = os.path.join(HERE, "data", "personal", "messages.jsonl")
 
 # Standard Dachen (大千) layout. Space is the first tone.
@@ -191,6 +196,71 @@ class HistoryEntry(collections.namedtuple("HistoryEntry", "text prev learned eng
     (word, prev) pairs it taught, and whether it counted an English term."""
 
 
+class Counts:
+    """One machine's learned counts: unigram, bigram, and English term forms."""
+
+    def __init__(self):
+        self.uni = collections.Counter()
+        self.bi = collections.Counter()
+        self.english = collections.defaultdict(collections.Counter)
+
+    @classmethod
+    def from_json(cls, data):
+        counts = cls()
+        counts.uni.update(data.get("unigram", {}))
+        for key, count in data.get("bigram", {}).items():
+            prev, word = key.split("\t")
+            counts.bi[(prev, word)] = count
+        for low, forms in data.get("english", {}).items():
+            counts.english[low].update(forms)
+        return counts
+
+    def to_json(self):
+        return {
+            "unigram": dict(self.uni),
+            "bigram": {f"{p}\t{w}": c for (p, w), c in self.bi.items()},
+            "english": {low: dict(forms) for low, forms in self.english.items()},
+        }
+
+    def add(self, other):
+        self.uni.update(other.uni)
+        self.bi.update(other.bi)
+        for low, forms in other.english.items():
+            self.english[low].update(forms)
+
+
+SHARED_FILE = re.compile(r"model-[A-Za-z0-9-]+\.json")  # not "model-x 2.json" (sync conflicts)
+
+
+def evicted_name(name):
+    """The file an iCloud placeholder (.<name>.icloud) stands for, else None."""
+    if name.startswith(".") and name.endswith(".icloud"):
+        return name[1 : -len(".icloud")]
+    return None
+
+
+def fetch_from_icloud(path, wait=True):
+    """If iCloud evicted `path` (leaving .<name>.icloud), ask for it back.
+
+    Returns False only if it is still just a placeholder (after waiting up to
+    10 seconds, or at once with wait=False); True otherwise (present, or
+    simply not there yet).
+    """
+    folder, name = os.path.split(path)
+    placeholder = os.path.join(folder, f".{name}.icloud")
+    if os.path.exists(path) or not os.path.exists(placeholder):
+        return True
+    subprocess.Popen(["brctl", "download", path],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not wait:
+        return False
+    for _ in range(100):
+        if os.path.exists(path):
+            return True
+        time.sleep(0.1)
+    return False
+
+
 class PersonalModel:
     """Counts of what the user wrote: Chinese words (unigram, bigram) and English terms.
 
@@ -198,24 +268,89 @@ class PersonalModel:
     often (DMA: {"DMA": 3}). `seen` remembers which occurrences in the text
     before the cursor were already counted, so rereading a document does not
     count its words again.
+
+    Several machines can share their learning through `shared_dir` (a synced
+    folder): each writes only its own file there, `path`, and reads every
+    other model-<machine>.json in it, so no file is ever written from two
+    places. `summed` adds all of them up and is what ranking reads (`uni`,
+    `bi`, `english`); learning changes this machine's `own` counts and
+    `summed` alike.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, shared_dir=None):
         self.path = path
-        self.uni = collections.Counter()
-        self.bi = collections.Counter()
-        self.english = collections.defaultdict(collections.Counter)
+        self.shared_dir = shared_dir
+        self.own = Counts()
         self.seen = collections.OrderedDict()
+        if shared_dir and not fetch_from_icloud(path):
+            # Starting empty would overwrite this machine's history at the next save.
+            raise RuntimeError(f"{path} is still in iCloud; keep the folder downloaded")
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-            self.uni.update(data.get("unigram", {}))
-            for key, count in data.get("bigram", {}).items():
-                prev, word = key.split("\t")
-                self.bi[(prev, word)] = count
-            for low, forms in data.get("english", {}).items():
-                self.english[low].update(forms)
+            self.own = Counts.from_json(data)
             self.seen.update((key, None) for key in data.get("english_seen", []))
+        self.summed = Counts()
+        self._others = {}  # path -> (mtime, Counts) of the other machines' files
+        # At start-up, wait for evicted files: summing without them could make
+        # a new machine re-seed from messages another machine already counted.
+        self.refresh_others(force=True, wait=True)
+
+    @property
+    def uni(self):
+        return self.summed.uni
+
+    @property
+    def bi(self):
+        return self.summed.bi
+
+    @property
+    def english(self):
+        return self.summed.english
+
+    def _sum(self):
+        summed = Counts()
+        summed.add(self.own)
+        for _, counts in self._others.values():
+            summed.add(counts)
+        self.summed = summed
+
+    def refresh_others(self, force=False, wait=False):
+        """Reload the other machines' files that changed; re-sum if any did.
+
+        An evicted file is requested from iCloud; with `wait` it is read once
+        it arrives, otherwise (while typing) it joins at a later refresh.
+        """
+        changed = force
+        if self.shared_dir and os.path.isdir(self.shared_dir):
+            mine = os.path.basename(self.path)
+            current = {}
+            names = set(os.listdir(self.shared_dir))
+            for name in list(names):
+                real = evicted_name(name)
+                if real and real != mine and SHARED_FILE.fullmatch(real):
+                    path = os.path.join(self.shared_dir, real)
+                    if fetch_from_icloud(path, wait=wait) and os.path.exists(path):
+                        names.add(real)
+            for name in names:
+                other = os.path.join(self.shared_dir, name)
+                if name == mine or not SHARED_FILE.fullmatch(name):
+                    continue
+                try:
+                    mtime = os.path.getmtime(other)
+                    if other in self._others and self._others[other][0] == mtime:
+                        current[other] = self._others[other]
+                        continue
+                    with open(other, encoding="utf-8") as f:
+                        current[other] = (mtime, Counts.from_json(json.load(f)))
+                    changed = True
+                except (OSError, ValueError, AttributeError, TypeError):
+                    continue  # mid-sync or not a counts file: try again next time
+            if set(current) != set(self._others):
+                changed = True
+            self._others = current
+        if changed:
+            self._sum()
 
     def learn_english(self, word, sign=1):
         """Count one sighting of an English term, in the form it was written.
@@ -227,12 +362,13 @@ class PersonalModel:
         is_term = 2 <= len(word) <= ENGLISH_MAX_LEN and ENGLISH_WORD.fullmatch(word)
         if not is_term or (sign > 0 and word.lower() in ENGLISH_STOPWORDS):
             return False
-        forms = self.english[word.lower()]
-        forms[word] += sign
-        if forms[word] <= 0:
-            del forms[word]
-        if not forms:
-            del self.english[word.lower()]
+        for counts in (self.own, self.summed):
+            forms = counts.english[word.lower()]
+            forms[word] += sign
+            if forms[word] <= 0:
+                del forms[word]
+            if not forms:
+                del counts.english[word.lower()]
         return True
 
     def english_form(self, low):
@@ -256,29 +392,30 @@ class PersonalModel:
         return sum(self.uni.values())
 
     def learn(self, word, prev, sign=1):
-        self.uni[word] += sign
-        if prev:
-            self.bi[(prev, word)] += sign
-        if self.uni[word] <= 0:
-            del self.uni[word]
-        if prev and self.bi[(prev, word)] <= 0:
-            del self.bi[(prev, word)]
+        for counts in (self.own, self.summed):
+            counts.uni[word] += sign
+            if prev:
+                counts.bi[(prev, word)] += sign
+            if counts.uni[word] <= 0:
+                del counts.uni[word]
+            if prev and counts.bi[(prev, word)] <= 0:
+                del counts.bi[(prev, word)]
 
     def save(self):
-        if len(self.english) > ENGLISH_LIMIT:
-            for low in [k for k, forms in self.english.items() if sum(forms.values()) < 2]:
-                del self.english[low]
+        """Write this machine's counts, then pick up the other machines'."""
+        pruned = False
+        if len(self.own.english) > ENGLISH_LIMIT:
+            for low in [k for k, forms in self.own.english.items() if sum(forms.values()) < 2]:
+                del self.own.english[low]
+                pruned = True
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        data = {
-            "unigram": dict(self.uni),
-            "bigram": {f"{p}\t{w}": c for (p, w), c in self.bi.items()},
-            "english": {low: dict(forms) for low, forms in self.english.items()},
-            "english_seen": list(self.seen),
-        }
+        data = self.own.to_json()
+        data["english_seen"] = list(self.seen)
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
         os.replace(tmp, self.path)
+        self.refresh_others(force=pruned)
 
     def bootstrap(self, messages_path, readings, occ):
         """Seed the counts from the user's past messages (segmented by the lexicon)."""
@@ -661,9 +798,65 @@ class Engine:
         return entry.text
 
 
-def load_personal(path=PERSONAL, messages=MESSAGES, readings=None, occ=None):
-    """The saved personal model, or one seeded from past messages on first run."""
-    personal = PersonalModel(path)
+class Storage(collections.namedtuple("Storage", "path shared_dir machine")):
+    """Where this machine's counts live: its file, the shared folder (None
+    when sync is off) and this machine's id (None when sync is off)."""
+
+
+def storage():
+    """The configured Storage: data/personal/model.json, or with sync on (see
+    ime/sync.py) this machine's model-<machine>.json in the shared folder."""
+    shared = None
+    if os.path.exists(CONFIG):
+        with open(CONFIG, encoding="utf-8") as f:
+            shared = json.load(f).get("sync_dir")
+    if not shared:
+        return Storage(PERSONAL, None, None)
+    ident = machine_id()
+    return Storage(os.path.join(shared, f"model-{ident}.json"), shared, ident)
+
+
+def hardware_uuid():
+    out = subprocess.run(
+        ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], capture_output=True, text=True
+    ).stdout
+    m = re.search(r'"IOPlatformUUID" = "([^"]+)"', out)
+    return m.group(1) if m else ""
+
+
+def machine_id():
+    """A stable name for this machine: host name plus a random tag, made once.
+
+    It is remade if the hardware changed (a Mac restored from another's
+    backup must not share that one's file).
+    """
+    path = os.path.join(SUPPORT, "machine-id")
+    hw = hardware_uuid()
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().split()
+        if lines and (len(lines) < 2 or not hw or lines[1] == hw):
+            return lines[0]  # (an ioreg failure is no reason to change ids)
+    host = re.sub(r"[^A-Za-z0-9-]", "", socket.gethostname().split(".")[0]) or "mac"
+    ident = f"{host}-{uuid.uuid4().hex[:6]}"
+    os.makedirs(SUPPORT, mode=0o700, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"{ident}\n{hw}\n")
+    return ident
+
+
+def load_personal(path=None, messages=MESSAGES, readings=None, occ=None):
+    """The saved personal model, or one seeded from past messages on first run.
+
+    With sync on (see ime/sync.py) the counts live in the shared folder, one
+    file per machine; with no `path` given, the configured place is used.
+    """
+    shared = None
+    if path is None:
+        path, shared, _ = storage()
+    personal = PersonalModel(path, shared_dir=shared)
+    # Only when no machine has counts yet: another one's file may already hold
+    # the same messages.
     if not personal.uni and messages and os.path.exists(messages):
         if readings is None:
             occ = cs.load_occ(os.path.join(LEXICON, "phrase.occ"))

@@ -116,13 +116,15 @@ def main():
     ap.add_argument("--socket", default=SOCKET)
     ap.add_argument("--no-lm", action="store_true")
     ap.add_argument("--no-log", action="store_true", help="do not record commits")
-    ap.add_argument("--personal", default=eg.PERSONAL, help="personal counts JSON")
+    ap.add_argument(
+        "--personal", help="personal counts JSON (default: as configured, see ime/sync.py)"
+    )
     args = ap.parse_args()
 
     # Everything this daemon writes (personal counts, log, socket) holds what
     # the user typed: readable by this user only.
     os.umask(0o077)
-    for path in (args.personal, LOG):
+    for path in (args.personal or eg.storage().path, LOG):
         if os.path.exists(path):
             os.chmod(path, 0o600)
 
@@ -132,12 +134,16 @@ def main():
 
     # One daemon at a time: a second would steal the socket and overwrite the
     # first one's personal counts. The lock is held until this process exits.
-    lock = open(args.socket + ".lock", "w")
+    lock = open(args.socket + ".lock", "a+")  # not "w": that would wipe a running daemon's pid
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         print(f"[{time.strftime('%H:%M:%S')}] another daemon is running; exiting", flush=True)
         return
+    lock.seek(0)
+    lock.truncate()
+    lock.write(str(os.getpid()))  # ime/sync.py stops exactly this process
+    lock.flush()
     if os.path.exists(args.socket):
         probe = socket.socket(socket.AF_UNIX)
         try:
