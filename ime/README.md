@@ -40,17 +40,31 @@ pkill -x Shouma; rm -rf ~/Library/Input\ Methods/Shouma.app && cp -R ime/macos/b
 
 ## Keys
 
-| Key                      | Composing                        | Not composing  |
-| ------------------------ | -------------------------------- | -------------- |
-| Dachen Zhuyin keys       | add a symbol                     | start a word   |
-| Enter                    | commit the highlighted candidate | passes through |
-| Shift+1..9 (`!@#$%^&*(`) | commit the Nth of the page       | passes through |
-| Tab / ↓, Shift-Tab / ↑   | move the highlight               | passes through |
-| → / ←, PageDown / PageUp | turn the page                    | passes through |
-| Esc                      | cancel                           | passes through |
-| Backspace                | delete a symbol                  | passes through |
-| `<` `>` `?` `:` `"` `!`  | commit, then ，。？：、！        | ，。？：、！   |
-| Caps Lock on             | English: keys pass through       |                |
+| Key                      | Composing                          | Not composing                                                                                               |
+| ------------------------ | ---------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Dachen Zhuyin keys       | add a symbol                       | start a word                                                                                                |
+| Enter                    | commit the highlighted candidate   | passes through                                                                                              |
+| Shift+1..9 (`!@#$%^&*(`) | commit the Nth of the page         | passes through                                                                                              |
+| Tab / ↓, Shift-Tab / ↑   | move the highlight                 | passes through                                                                                              |
+| → / ←, PageDown / PageUp | turn the page                      | passes through                                                                                              |
+| Esc                      | cancel                             | passes through                                                                                              |
+| Backspace                | delete a symbol                    | passes through                                                                                              |
+| `<` `>` `?` `:` `"` `!`  | commit, then ，。？：、！          | ，。？：、！                                                                                                |
+| Shift+letter             | commit, then start an English word | start an English word (Rust, DMA, Qwen3); letters and digits stay English until space, punctuation or Enter |
+| Caps Lock on             | English: keys pass through         |                                                                                                             |
+
+## English terms
+
+English terms are candidates when the Dachen keys typed spell one (`rust`
+→ rust). The list is the user's own terms, never a general dictionary: words
+written at least twice in `data/personal/messages.jsonl`, plus words learned
+while typing — each English word typed after Shift, each one picked from the
+candidates, and each one found in the text before the cursor (every
+occurrence counted once). In messages and in the text before the cursor only
+words next to Chinese text count; common words (the, this, and, …) never
+count, however they were typed. A
+learned term becomes a candidate on its second sighting; one of 3+ letters is
+then ranked first.
 
 ## Uninstall
 

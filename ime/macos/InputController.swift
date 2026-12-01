@@ -33,7 +33,12 @@ private enum Key {
 /// (first symbol per character, or more), Enter commits the highlighted
 /// candidate, Shift+1..9 commits the Nth of the page, Tab/↓ and Shift-Tab/↑
 /// move the highlight, →/← turn the page, Esc cancels, Backspace deletes a
-/// symbol. Caps Lock passes keys through for English.
+/// symbol.
+///
+/// English: Shift+letter starts an English word (Rust, DMA, Qwen3) that
+/// letters and digits extend until a space, punctuation or Enter; it is
+/// reported to the daemon, which learns it as a candidate term. Under Caps
+/// Lock keys pass straight through (terms typed so are learned from context).
 @objc(BestJueinInputController)
 final class BestJueinInputController: IMKInputController {
     private static let panel = CandidatePanel()
@@ -49,6 +54,7 @@ final class BestJueinInputController: IMKInputController {
     private var lastMs: Double = 0
     private var status = ""
     private var serial = 0
+    private var english: String?  // an English word started with Shift, shown as marked text
 
     private var typed: String { symbols.joined() }
 
@@ -69,17 +75,13 @@ final class BestJueinInputController: IMKInputController {
     }
 
     override func deactivateServer(_ sender: Any!) {
-        if let client = sender as? IMKTextInput, composing {
-            commit(.highlighted, client: client, strict: false)
-        }
+        if let client = sender as? IMKTextInput { finishAll(client) }
         clear()
         super.deactivateServer(sender)
     }
 
     override func commitComposition(_ sender: Any!) {
-        if let client = sender as? IMKTextInput, composing {
-            commit(.highlighted, client: client, strict: false)
-        }
+        if let client = sender as? IMKTextInput { finishAll(client) }
     }
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
@@ -88,11 +90,44 @@ final class BestJueinInputController: IMKInputController {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.characters ?? ""
 
-        // Shortcuts and English pass through; finish any word first.
-        if flags.contains(.command) || flags.contains(.control) || flags.contains(.option)
-            || flags.contains(.capsLock) {
-            if composing { commit(.highlighted, client: client, strict: false) }
+        // Shortcuts pass through; finish any word first.
+        if flags.contains(.command) || flags.contains(.control) || flags.contains(.option) {
+            finishAll(client)
             return false
+        }
+
+        // Caps Lock: English goes straight to the app. Terms typed this way
+        // are learned later, from the text before the cursor.
+        if flags.contains(.capsLock) {
+            finishAll(client)
+            return false
+        }
+
+        if let word = english {
+            switch event.keyCode {
+            case Key.delete:
+                let shorter = String(word.dropLast())
+                if shorter.isEmpty { cancel(client) } else { markEnglish(shorter, client: client) }
+                return true
+            case Key.returnKey, Key.enter, Key.escape:
+                finishEnglish(client)
+                return true
+            default:
+                break
+            }
+            if isAsciiAlphanumeric(chars) {
+                markEnglish(word + chars, client: client)
+                return true
+            }
+            finishEnglish(client)  // then the key does what it does after any word
+        }
+
+        // Shift+letter starts an English word: it and the letters after it stay
+        // English until a space, punctuation or Enter (Rust, DMA, Qwen3).
+        if flags.contains(.shift), chars.count == 1, chars.first!.isASCII, chars.first!.isLetter {
+            if composing { commit(.highlighted, client: client, strict: false) }
+            markEnglish(chars, client: client)
+            return true
         }
 
         if composing {
@@ -169,6 +204,36 @@ final class BestJueinInputController: IMKInputController {
             commit(.highlighted, client: client, strict: false)
         }
         return false
+    }
+
+    // MARK: - English
+
+    private func isAsciiAlphanumeric(_ chars: String) -> Bool {
+        chars.count == 1 && chars.first!.isASCII && (chars.first!.isLetter || chars.first!.isNumber)
+    }
+
+    private func markEnglish(_ word: String, client: IMKTextInput) {
+        english = word
+        Self.panel.hide()
+        client.setMarkedText(
+            NSAttributedString(
+                string: word, attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue]),
+            selectionRange: NSRange(location: word.utf16.count, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
+
+    private func finishEnglish(_ client: IMKTextInput) {
+        guard let word = english else { return }
+        english = nil
+        insert(word, client: client)
+        EngineClient.shared.send(["op": "observe_english", "word": word])
+        EngineClient.shared.send(["op": "commit_text", "text": word])
+    }
+
+    /// Ends whatever is being typed: the Zhuyin word or the English one.
+    private func finishAll(_ client: IMKTextInput) {
+        if composing { commit(.highlighted, client: client, strict: false) }
+        finishEnglish(client)
     }
 
     // MARK: - Composition
@@ -270,6 +335,7 @@ final class BestJueinInputController: IMKInputController {
     }
 
     private func clear() {
+        english = nil
         symbols = []
         keys = []
         candidates = []
@@ -305,7 +371,8 @@ final class BestJueinInputController: IMKInputController {
     }
 
     /// Up to 200 characters before the cursor, "" at the start of a document,
-    /// nil when the app does not say.
+    /// nil when the app does not say. The 200 must match CLIENT_CONTEXT_CHARS
+    /// in engine.py.
     private func textBeforeCursor(_ client: IMKTextInput) -> String? {
         let range = client.selectedRange()
         guard range.location != NSNotFound else { return nil }

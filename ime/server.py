@@ -10,6 +10,9 @@ One JSON object per line in each direction:
   {"op": "commit", "word": "我們", "context": ... | null, "log": {...}}
       -> {"ok": true}            learns the word; appends "log" to ime_log.jsonl
   {"op": "commit_text", "text": "，"}  -> {"ok": true}   context only
+  {"op": "observe_english", "word": "Rust"} -> {"ok": true}
+      an English term typed outside the candidates; learned as a candidate
+      once seen twice (also from English found in "context")
   {"op": "ping"} -> {"ok": true}
   {"op": "save"} -> {"ok": true}
 
@@ -59,6 +62,7 @@ class Service:
                 self.unsaved = 0
                 return {"ok": True}
             if req.get("context") is not None:
+                self.engine.observe_context(req["context"])
                 self.engine.set_context(req["context"])
             if op == "rank":
                 symbols = list(req.get("symbols", ""))
@@ -85,6 +89,9 @@ class Service:
                 return {"ok": True}
             if op == "commit_text":
                 self.engine.commit_text(req.get("text", ""))
+                return {"ok": True}
+            if op == "observe_english":
+                self.engine.observe_english(req.get("word", ""))
                 return {"ok": True}
         return {"ok": False, "error": f"unknown op {op!r}"}
 

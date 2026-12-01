@@ -54,27 +54,55 @@ DACHEN = {
 }
 KEY_OF = {sym: key for key, sym in DACHEN.items()}
 TONE_SYMBOLS = set(cs.TONE_MARKS + cs.TONE1)
-MAX_CONTEXT_CHARS = 400  # the LM is re-primed with the tail past this
+MAX_CONTEXT_CHARS = 400  # past this, the LM is re-primed with the last CLIENT_CONTEXT_CHARS
+# How much text before the cursor the input method sends; must match the 200
+# in textBeforeCursor (ime/macos/InputController.swift).
+CLIENT_CONTEXT_CHARS = 200
 ENGLISH_WORD = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+ENGLISH_MAX_LEN = 20  # longer tokens are hashes, base64, paths: never terms
+# Common English function words: never terms, even beside Chinese text.
+ENGLISH_STOPWORDS = frozenset(
+    "a an and are as at be but by can do for from had has have he her his i if in "
+    "into is it its me my no not of on or our she so than that the their them then "
+    "there these they this to too us was we were what when which who will with you your"
+    .split()
+)
+_SPACES = " \t\u3000"
+
+
+def english_terms(text):
+    """English words in text that read as terms inside Chinese, as regex matches.
+
+    A term sits right next to a Chinese character (spaces between allowed) on
+    at least one side, like Rust in 「我用 Rust 寫」; words inside an English
+    sentence are not terms. Stopwords and over-long tokens are left out.
+    """
+    for m in ENGLISH_WORD.finditer(text):
+        word = m.group()
+        if not 2 <= len(word) <= ENGLISH_MAX_LEN or word.lower() in ENGLISH_STOPWORDS:
+            continue
+        before = text[: m.start()].rstrip(_SPACES)[-1:]
+        after = text[m.end():].lstrip(_SPACES)[:1]
+        if (before and cs.is_cjk(before)) or (after and cs.is_cjk(after)):
+            yield m
 
 
 def load_english(messages_path):
     """The user's own English terms: {lowercase: form to insert}.
 
-    Only words of 2+ characters the user wrote at least twice (rust, kernel,
-    DMA), in the casing they used most: names and technical terms that sit
-    inside Chinese sentences, not general English, which this input method
-    is not for.
+    Terms (see english_terms) the user wrote at least twice (rust, kernel,
+    DMA), in the casing they used most; not general English, which this
+    input method is not for.
     """
     words = {}
     if messages_path and os.path.exists(messages_path):
         forms = collections.defaultdict(collections.Counter)
         with open(messages_path, encoding="utf-8") as f:
             for line in f:
-                for w in ENGLISH_WORD.findall(json.loads(line)["text"]):
-                    forms[w.lower()][w] += 1
+                for m in english_terms(json.loads(line)["text"]):
+                    forms[m.group().lower()][m.group()] += 1
         for low, counts in forms.items():
-            if len(low) >= 2 and sum(counts.values()) >= 2:
+            if sum(counts.values()) >= 2:
                 words[low] = counts.most_common(1)[0][0]
     return words
 
@@ -122,13 +150,28 @@ def segmentations(symbols, limit=256):
     return sorted(out, key=lambda x: x[1])
 
 
+ENGLISH_MIN_COUNT = 2  # sightings before a learned English term becomes a candidate
+SEEN_LIMIT = 5000  # remembered English occurrences in context, for dedup
+ENGLISH_LIMIT = 3000  # learned terms kept; past it, ones seen only once are dropped
+OCCURRENCE_PREFIX = 16  # characters before a term that identify its occurrence
+TYPED_MEMORY = 20  # commits a typed term waits to be seen in context before it is forgotten
+
+
 class PersonalModel:
-    """Unigram and bigram counts of the words the user committed."""
+    """Counts of what the user wrote: Chinese words (unigram, bigram) and English terms.
+
+    `english` maps a lowercased term to the forms it was written in, with how
+    often (DMA: {"DMA": 3}). `seen` remembers which occurrences in the text
+    before the cursor were already counted, so rereading a document does not
+    count its words again.
+    """
 
     def __init__(self, path):
         self.path = path
         self.uni = collections.Counter()
         self.bi = collections.Counter()
+        self.english = collections.defaultdict(collections.Counter)
+        self.seen = collections.OrderedDict()
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
@@ -136,6 +179,43 @@ class PersonalModel:
             for key, count in data.get("bigram", {}).items():
                 prev, word = key.split("\t")
                 self.bi[(prev, word)] = count
+            for low, forms in data.get("english", {}).items():
+                self.english[low].update(forms)
+            self.seen.update((key, None) for key in data.get("english_seen", []))
+
+    def learn_english(self, word, sign=1):
+        """Count one sighting of an English term, in the form it was written.
+
+        Returns False, counting nothing, for what is never a term: a stopword,
+        or a token too short, too long or not a word. Undoing (sign -1) always
+        applies.
+        """
+        is_term = 2 <= len(word) <= ENGLISH_MAX_LEN and ENGLISH_WORD.fullmatch(word)
+        if not is_term or (sign > 0 and word.lower() in ENGLISH_STOPWORDS):
+            return False
+        forms = self.english[word.lower()]
+        forms[word] += sign
+        if forms[word] <= 0:
+            del forms[word]
+        if not forms:
+            del self.english[word.lower()]
+        return True
+
+    def english_form(self, low):
+        """The usual form of a learned term once it has enough sightings, else None."""
+        forms = self.english.get(low)
+        if forms and sum(forms.values()) >= ENGLISH_MIN_COUNT:
+            return forms.most_common(1)[0][0]
+        return None
+
+    def first_sighting(self, key):
+        """True once per occurrence key; remembers the last SEEN_LIMIT keys."""
+        if key in self.seen:
+            return False
+        self.seen[key] = None
+        while len(self.seen) > SEEN_LIMIT:
+            self.seen.popitem(last=False)
+        return True
 
     @property
     def total(self):
@@ -151,10 +231,15 @@ class PersonalModel:
             del self.bi[(prev, word)]
 
     def save(self):
+        if len(self.english) > ENGLISH_LIMIT:
+            for low in [k for k, forms in self.english.items() if sum(forms.values()) < 2]:
+                del self.english[low]
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         data = {
             "unigram": dict(self.uni),
             "bigram": {f"{p}\t{w}": c for (p, w), c in self.bi.items()},
+            "english": {low: dict(forms) for low, forms in self.english.items()},
+            "english_seen": list(self.seen),
         }
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -199,6 +284,11 @@ class Engine:
         self.pieces = {}  # composed candidate -> the lexicon words it joins
         self._lm_scores = {}
         self._matches = {}
+        # Terms counted when typed, with the commit number they were typed at,
+        # whose occurrence the text before the cursor has not shown yet: that
+        # sighting must not count again. Forgotten after TYPED_MEMORY commits.
+        self._typed_unseen = collections.defaultdict(collections.deque)
+        self._commits = 0
         self._log_total = math.log(sum(c for c in self.occ.values() if c > 0))
         self.english = load_english(MESSAGES)
         if self.lm:
@@ -277,12 +367,15 @@ class Engine:
                 if split_cost + q < found.get(text, 99):
                     found[text] = split_cost + q
                     self.pieces[text] = pieces
-        # The same keys read as letters: one of the user's English terms
-        # competes at the best cost, and the LM decides.
+        # The same keys read as letters: one of the user's English terms. A
+        # term of 3+ letters goes first (a Chinese abbreviation rarely spells
+        # one); a 2-letter one (md) competes at the best cost and the LM decides.
         letters = "".join(KEY_OF[s] for s in symbols)
-        word = self.english.get(letters) if letters.isascii() and letters.isalnum() else None
+        word = None
+        if letters.isascii() and letters.isalnum():
+            word = self.english.get(letters) or self.personal.english_form(letters)
         if word:
-            found[word] = 0
+            found[word] = -1 if len(letters) >= 3 else 0
         return found
 
     def rank(self, symbols):
@@ -330,20 +423,63 @@ class Engine:
     # ------------------------------------------------------------ commits
 
     def _append_context(self, text):
+        self._commits += 1
         self.context += text
         self._lm_scores.clear()
         if not self.lm:
             return
         if len(self.context) > MAX_CONTEXT_CHARS:
-            self.context = self.context[-MAX_CONTEXT_CHARS // 2:]
+            self.context = self.context[-CLIENT_CONTEXT_CHARS:]
             self.lm.reset(self.context)
         else:
             self.lm.feed(text)
 
+    def observe_english(self, word):
+        """The user typed an English term (Shift+letter, or picked a candidate)."""
+        if self.personal.learn_english(word):
+            self._typed_unseen[word].append(self._commits)
+
+    def _take_typed(self, word):
+        """True if `word` was typed recently and not yet seen in context; consumes it."""
+        typed = self._typed_unseen.get(word)
+        while typed and typed[0] < self._commits - TYPED_MEMORY:
+            typed.popleft()  # the app never showed it: forget
+        if not typed:
+            self._typed_unseen.pop(word, None)
+            return False
+        typed.popleft()
+        if not typed:
+            del self._typed_unseen[word]
+        return True
+
+    def observe_context(self, text):
+        """Learn English terms from the text before the cursor, each occurrence once.
+
+        An occurrence is identified by the term and the OCCURRENCE_PREFIX
+        characters before it, which stay the same as the user keeps typing
+        after it. In a full window, terms too close to its start are skipped
+        (their prefix shifts as the window slides), as is a term ending at the
+        cursor (it may be half typed). The first sighting of a term just typed
+        is that same occurrence, already counted.
+        """
+        full = len(text) >= CLIENT_CONTEXT_CHARS
+        for m in english_terms(text):
+            if (full and m.start() < OCCURRENCE_PREFIX) or m.end() == len(text):
+                continue
+            word = m.group()
+            key = text[max(0, m.start() - OCCURRENCE_PREFIX): m.start()] + word
+            if not self.personal.first_sighting(key):
+                continue
+            if not self._take_typed(word):
+                self.personal.learn_english(word)
+
     def commit(self, word):
         """Commit a candidate: it becomes context, and its words are learned."""
         learned = []
-        for piece in self.pieces.get(word, (word,)) if word not in self.readings else (word,):
+        pieces = (word,) if word in self.readings else self.pieces.get(word, (word,))
+        if ENGLISH_WORD.fullmatch(word):
+            self.observe_english(word)
+        for piece in pieces:
             self.personal.learn(piece, self.prev)
             learned.append((piece, self.prev))
             self.prev = piece
@@ -358,7 +494,7 @@ class Engine:
         LM is re-primed. The previous word is kept only if the text still ends
         with it.
         """
-        text = text[-MAX_CONTEXT_CHARS // 2:]
+        text = text[-CLIENT_CONTEXT_CHARS:]
         if self.context.endswith(text) and (text or not self.context):
             return
         self.context = text
@@ -381,12 +517,19 @@ class Engine:
         text, prev, learned = self.history.pop()
         for piece, piece_prev in reversed(learned):
             self.personal.learn(piece, piece_prev, sign=-1)
+        if learned and ENGLISH_WORD.fullmatch(text):
+            self.personal.learn_english(text, sign=-1)
+            typed = self._typed_unseen.get(text)
+            if typed:
+                typed.pop()
+                if not typed:
+                    del self._typed_unseen[text]
         self.prev = prev
         self.context = self.context[: len(self.context) - len(text)]
         self._lm_scores.clear()
         self._matches.clear()
         if self.lm:
-            self.lm.reset(self.context[-MAX_CONTEXT_CHARS // 2:])
+            self.lm.reset(self.context[-CLIENT_CONTEXT_CHARS:])
         return text
 
 

@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import collision_stats as cs  # noqa: E402
 import context_eval as ce  # noqa: E402
 import engine as eg  # noqa: E402
+from progress import ProgressFile  # noqa: E402
 
 TOKEN = re.compile(r"[㐀-鿿豈-﫿]+|[A-Za-z][A-Za-z0-9]*|.", re.S)
 
@@ -62,6 +63,7 @@ def main():
             else:
                 prev = None
 
+    progress = ProgressFile("english_eval", "english_eval", args.limit, "中文詞")
     en = {"n": 0, "top1": 0, "page": 0, "missing": 0}
     zh = {"n": 0, "stolen": 0}
     en_miss, en_low, stolen = [], [], []
@@ -93,8 +95,10 @@ def main():
                     zh["stolen"] += 1
                     stolen.append(f"{t}（{''.join(eg.KEY_OF[s] for s in symbols)} → {ranked[0]}）")
                 engine.commit(t)
+                progress.update(zh["n"], detail=f"英文 {en['n']} 個")
             else:
                 engine.commit_text(t)
+    progress.finish()
 
     pct = lambda a, b: f"{100 * a / b:.1f}%" if b else "—"  # noqa: E731
     print(f"英文字 {en['n']} 個：首選 {pct(en['top1'], en['n'])}，第一頁 {pct(en['page'], en['n'])}，"
