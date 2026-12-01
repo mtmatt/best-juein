@@ -1,0 +1,317 @@
+import Cocoa
+import InputMethodKit
+
+/// Dachen (大千) layout, as engine.DACHEN; space is the first tone.
+private let dachen: [String: String] = [
+    "1": "ㄅ", "q": "ㄆ", "a": "ㄇ", "z": "ㄈ",
+    "2": "ㄉ", "w": "ㄊ", "s": "ㄋ", "x": "ㄌ",
+    "3": "ˇ", "e": "ㄍ", "d": "ㄎ", "c": "ㄏ",
+    "4": "ˋ", "r": "ㄐ", "f": "ㄑ", "v": "ㄒ",
+    "5": "ㄓ", "t": "ㄔ", "g": "ㄕ", "b": "ㄖ",
+    "6": "ˊ", "y": "ㄗ", "h": "ㄘ", "n": "ㄙ",
+    "7": "˙", "u": "ㄧ", "j": "ㄨ", "m": "ㄩ",
+    "8": "ㄚ", "i": "ㄛ", "k": "ㄜ", ",": "ㄝ",
+    "9": "ㄞ", "o": "ㄟ", "l": "ㄠ", ".": "ㄡ",
+    "0": "ㄢ", "p": "ㄣ", ";": "ㄤ", "/": "ㄥ",
+    "-": "ㄦ", " ": "ˉ",
+]
+private let tones: Set<String> = ["ˇ", "ˋ", "ˊ", "˙", "ˉ"]
+private let shiftDigits = Array("!@#$%^&*(").map(String.init)
+private let punctuation: [String: String] = [
+    "<": "，", ">": "。", "?": "？", ":": "：", "\"": "、", "!": "！",
+]
+private let pageSize = 9
+
+private enum Key {
+    static let returnKey: UInt16 = 36, enter: UInt16 = 76, tab: UInt16 = 48
+    static let delete: UInt16 = 51, escape: UInt16 = 53
+    static let left: UInt16 = 123, right: UInt16 = 124, down: UInt16 = 125, up: UInt16 = 126
+    static let pageUp: UInt16 = 116, pageDown: UInt16 = 121
+}
+
+/// One per client text view. Keys follow proto.py's AB mode: type Zhuyin
+/// (first symbol per character, or more), Enter commits the highlighted
+/// candidate, Shift+1..9 commits the Nth of the page, Tab/↓ and Shift-Tab/↑
+/// move the highlight, →/← turn the page, Esc cancels, Backspace deletes a
+/// symbol. Caps Lock passes keys through for English.
+@objc(BestJueinInputController)
+final class BestJueinInputController: IMKInputController {
+    private static let panel = CandidatePanel()
+
+    private var symbols: [String] = []
+    private var keys: [String] = []
+    private var context: String?  // text before the cursor when composing began
+    private var candidates: [String] = []
+    private var total = 0
+    private var rankedFor = ""  // the symbols `candidates` answer
+    private var hasRanking = false  // the daemon answered for `rankedFor`
+    private var selected = 0
+    private var lastMs: Double = 0
+    private var status = ""
+    private var serial = 0
+
+    private var typed: String { symbols.joined() }
+
+    /// What a commit picks: the highlighted candidate, or the Nth of its page.
+    private enum Pick {
+        case highlighted
+        case onPage(Int)
+    }
+    private var composing: Bool { !symbols.isEmpty }
+
+    override func recognizedEvents(_ sender: Any!) -> Int {
+        Int(NSEvent.EventTypeMask.keyDown.rawValue)
+    }
+
+    override func activateServer(_ sender: Any!) {
+        super.activateServer(sender)
+        EngineClient.shared.startServerIfNeeded()
+    }
+
+    override func deactivateServer(_ sender: Any!) {
+        if let client = sender as? IMKTextInput, composing {
+            commit(.highlighted, client: client, strict: false)
+        }
+        clear()
+        super.deactivateServer(sender)
+    }
+
+    override func commitComposition(_ sender: Any!) {
+        if let client = sender as? IMKTextInput, composing {
+            commit(.highlighted, client: client, strict: false)
+        }
+    }
+
+    override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        guard let event = event, event.type == .keyDown,
+              let client = sender as? IMKTextInput else { return false }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let chars = event.characters ?? ""
+
+        // Shortcuts and English pass through; finish any word first.
+        if flags.contains(.command) || flags.contains(.control) || flags.contains(.option)
+            || flags.contains(.capsLock) {
+            if composing { commit(.highlighted, client: client, strict: false) }
+            return false
+        }
+
+        if composing {
+            switch event.keyCode {
+            case Key.returnKey, Key.enter:
+                keys.append("⏎")
+                commit(.highlighted, client: client, strict: true)
+                return true
+            case Key.delete:
+                symbols.removeLast()
+                keys.append("⌫")
+                if composing { refresh(client) } else { cancel(client) }
+                return true
+            case Key.escape:
+                cancel(client)
+                return true
+            case Key.tab:
+                keys.append(flags.contains(.shift) ? "⇤" : "⇥")
+                move(by: flags.contains(.shift) ? -1 : 1, client: client)
+                return true
+            case Key.down:
+                keys.append("↓")
+                move(by: 1, client: client)
+                return true
+            case Key.up:
+                keys.append("↑")
+                move(by: -1, client: client)
+                return true
+            case Key.right, Key.pageDown:
+                keys.append("→")
+                turnPage(by: 1, client: client)
+                return true
+            case Key.left, Key.pageUp:
+                keys.append("←")
+                turnPage(by: -1, client: client)
+                return true
+            default:
+                break
+            }
+            if let digit = shiftDigits.firstIndex(of: chars) {
+                keys.append(chars)
+                commit(.onPage(digit), client: client, strict: true)
+                return true
+            }
+        }
+
+        // Keypad digits and . / - are numbers, not Zhuyin. (Arrow keys carry
+        // this flag too, which is why this comes after the switch above.)
+        if flags.contains(.numericPad) {
+            if composing { commit(.highlighted, client: client, strict: false) }
+            return false
+        }
+
+        if let mark = punctuation[chars] {
+            if composing { commit(.highlighted, client: client, strict: false) }
+            insert(mark, client: client)
+            EngineClient.shared.send(["op": "commit_text", "text": mark])
+            return true
+        }
+
+        if !flags.contains(.shift), let symbol = dachen[chars] {
+            if !composing {
+                if tones.contains(symbol) { return false }  // a lone space or 3/4/6/7
+                context = textBeforeCursor(client)
+                keys = []
+            }
+            symbols.append(symbol)
+            keys.append(chars)
+            refresh(client)
+            return true
+        }
+
+        if composing {  // anything else: finish the word, then let the app have the key
+            commit(.highlighted, client: client, strict: false)
+        }
+        return false
+    }
+
+    // MARK: - Composition
+
+    private func refresh(_ client: IMKTextInput) {
+        let text = typed
+        let marked = NSAttributedString(
+            string: text,
+            attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue])
+        client.setMarkedText(
+            marked, selectionRange: NSRange(location: text.utf16.count, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0))
+        let mine = EngineClient.shared.nextGeneration()
+        serial = mine
+        showPanel(client)
+        EngineClient.shared.request(rankRequest(text), generation: mine) { [weak self] reply in
+            guard let self = self, mine == self.serial else { return }  // a newer key won
+            self.accept(reply, for: text)
+            self.showPanel(client)
+        }
+    }
+
+    private func rankRequest(_ text: String) -> [String: Any] {
+        ["op": "rank", "symbols": text, "context": context ?? NSNull()]
+    }
+
+    private func accept(_ reply: [String: Any]?, for text: String) {
+        candidates = reply?["candidates"] as? [String] ?? []
+        total = reply?["total"] as? Int ?? candidates.count
+        lastMs = reply?["ms"] as? Double ?? 0
+        rankedFor = text
+        hasRanking = reply != nil
+        selected = 0
+        status = reply == nil ? "排序服務啟動中…（Enter 送出注音）" : (candidates.isEmpty ? "沒有符合的詞" : "")
+    }
+
+    private func move(by step: Int, client: IMKTextInput) {
+        guard !candidates.isEmpty else { return }
+        selected = (selected + step + candidates.count) % candidates.count
+        showPanel(client)
+    }
+
+    private func turnPage(by step: Int, client: IMKTextInput) {
+        guard !candidates.isEmpty else { return }
+        let pages = (candidates.count - 1) / pageSize + 1
+        selected = (((selected / pageSize) + step + pages) % pages) * pageSize
+        showPanel(client)
+    }
+
+    /// Commits a candidate of the current ranking, fetching it first (waiting
+    /// at most 0.3 s) if the latest keystroke has not been answered yet; a
+    /// fresh ranking resets the highlight to its first candidate.
+    ///
+    /// Without a ranking (the daemon is down or slow) the typed Zhuyin is
+    /// inserted, so nothing typed is lost. With a ranking but no such
+    /// candidate: `strict` (Enter, Shift+N: a deliberate pick) beeps and keeps
+    /// composing; otherwise (leaving the word) the Zhuyin is inserted.
+    private func commit(_ pick: Pick, client: IMKTextInput, strict: Bool) {
+        let text = typed
+        if rankedFor != text || !hasRanking {
+            accept(EngineClient.shared.requestSync(rankRequest(text)), for: text)
+        }
+        let index: Int
+        switch pick {
+        case .highlighted: index = selected
+        case .onPage(let n): index = (selected / pageSize) * pageSize + n
+        }
+        guard hasRanking, index < candidates.count else {
+            if hasRanking && strict {
+                NSSound.beep()
+                showPanel(client)
+                return
+            }
+            insert(text, client: client)
+            EngineClient.shared.send(["op": "commit_text", "text": text])
+            clear()
+            return
+        }
+        let word = candidates[index]
+        insert(word, client: client)
+        let log: [String: Any] = [
+            "mode": "ime", "keys": keys, "symbols": text, "rank": index + 1,
+            "candidates": total, "ms": lastMs,
+        ]
+        EngineClient.shared.send(
+            ["op": "commit", "word": word, "context": context ?? NSNull(), "log": log])
+        clear()
+    }
+
+    private func cancel(_ client: IMKTextInput) {
+        client.setMarkedText(
+            "", selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0))
+        clear()
+    }
+
+    private func insert(_ text: String, client: IMKTextInput) {
+        client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
+
+    private func clear() {
+        symbols = []
+        keys = []
+        candidates = []
+        rankedFor = ""
+        hasRanking = false
+        selected = 0
+        status = ""
+        serial = EngineClient.shared.nextGeneration()  // drop replies still in flight
+        Self.panel.hide()
+    }
+
+    // MARK: - Panel and context
+
+    private func showPanel(_ client: IMKTextInput) {
+        guard composing else {
+            Self.panel.hide()
+            return
+        }
+        let current = rankedFor == typed ? candidates : []
+        let start = (selected / pageSize) * pageSize
+        let page = Array(current.dropFirst(start).prefix(pageSize))
+        var footer = status
+        if !current.isEmpty {
+            let pages = (current.count - 1) / pageSize + 1
+            footer = "\(start / pageSize + 1)/\(pages)"
+        }
+        var caret = NSRect.zero
+        _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &caret)
+        Self.panel.show(
+            typed: typed, page: page,
+            selected: current.isEmpty ? nil : selected - start,
+            footer: footer, caret: caret)
+    }
+
+    /// Up to 200 characters before the cursor, "" at the start of a document,
+    /// nil when the app does not say.
+    private func textBeforeCursor(_ client: IMKTextInput) -> String? {
+        let range = client.selectedRange()
+        guard range.location != NSNotFound else { return nil }
+        if range.location == 0 { return "" }
+        let start = max(0, range.location - 200)
+        let before = NSRange(location: start, length: range.location - start)
+        return client.attributedSubstring(from: before)?.string
+    }
+}

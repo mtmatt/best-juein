@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_TW</string>
+	<key>CFBundleExecutable</key>
+	<string>Shouma</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.bestjuein.inputmethod.Shouma</string>
+	<key>CFBundleName</key>
+	<string>首碼注音</string>
+	<key>CFBundleDisplayName</key>
+	<string>首碼注音</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSBackgroundOnly</key>
+	<true/>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>InputMethodConnectionName</key>
+	<string>org.bestjuein.inputmethod.Shouma_Connection</string>
+	<key>InputMethodServerControllerClass</key>
+	<string>BestJueinInputController</string>
+	<key>TISInputSourceID</key>
+	<string>org.bestjuein.inputmethod.Shouma</string>
+	<key>TISIntendedLanguage</key>
+	<string>zh-Hant</string>
+	<key>tsInputMethodCharacterRepertoireKey</key>
+	<array>
+		<string>Hant</string>
+	</array>
+	<key>tsInputMethodIconFileKey</key>
+	<string>icon.tiff</string>
+	<key>BestJueinServerCommand</key>
+	<array>
+		<string>__PYTHON__</string>
+		<string>__SERVER__</string>
+	</array>
+</dict>
+</plist>
