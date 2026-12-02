@@ -649,6 +649,20 @@ class Engine:
         self._matches_by_key0[key0].add(groups)
         return hit
 
+    def _reads_as(self, groups, word):
+        """Whether the groups match one of the word's readings, tones aside."""
+
+        def toneless(s):
+            return "".join(c for c in s if c not in TONE_SYMBOLS)
+
+        for reading in self.readings.get(word, ()):
+            if len(reading) == len(groups) and all(
+                toneless(g)[0] == syl[0] and cs.is_subsequence(toneless(g), toneless(syl))
+                for g, syl in zip(groups, reading)
+            ):
+                return True
+        return False
+
     def _compose(self, groups, beam=4, max_piece=4, keep=6):
         """Join lexicon words to cover all groups, for text that is no single word."""
         n = len(groups)
@@ -680,6 +694,12 @@ class Engine:
             if len(groups) < 2:
                 continue
             for text, pieces, q in self._compose(groups):
+                # A lexicon word joined from pieces read some other way (不 +
+                # 會 read ㄎㄨㄞˋ, for ㄅㄨㄎ) is not that word as typed: one
+                # tier down. Unless only the tones differ (這個 is ㄓㄜˋ ㄍㄜ˙
+                # in the lexicon; ㄓㄍㄜˋ means it all the same).
+                if text in self.readings and not self._reads_as(groups, text):
+                    q += 1
                 if split_cost + q < found.get(text, 99):
                     found[text] = split_cost + q
                     self.pieces[text] = pieces

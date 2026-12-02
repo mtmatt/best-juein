@@ -16,13 +16,13 @@ private let dachen: [String: String] = [
     "-": "ㄦ", " ": "ˉ",
 ]
 private let tones: Set<String> = ["ˇ", "ˋ", "ˊ", "˙", "ˉ"]
-private let shiftDigits = Array("!@#$%^&*(").map(String.init)
 private let punctuation: [String: String] = [
     "<": "，", ">": "。", "?": "？", ":": "：", "\"": "、", "!": "！",
     "[": "「", "]": "」", "{": "『", "}": "』",
     "\\": "、",
 ]
-private let pageSize = 9
+private let pageSize = 4  // more is more to read
+private let shiftDigits = Array("!@#$%^&*(".prefix(pageSize)).map(String.init)
 
 private enum Key {
     static let returnKey: UInt16 = 36, enter: UInt16 = 76, tab: UInt16 = 48
@@ -33,7 +33,7 @@ private enum Key {
 
 /// One per client text view. Keys follow proto.py's AB mode: type Zhuyin
 /// (first symbol per character, or more), Enter commits the highlighted
-/// candidate, Shift+1..9 commits the Nth of the page, Tab/↓ and Shift-Tab/↑
+/// candidate, Shift+1..4 commits the Nth of the page, Tab/↓ and Shift-Tab/↑
 /// move the highlight, →/← turn the page, Esc cancels, Backspace deletes a
 /// symbol.
 ///

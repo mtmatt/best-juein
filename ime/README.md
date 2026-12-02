@@ -57,7 +57,7 @@ LM has loaded (about a second more); `server.log` records each step's time.
 | ------------------------ | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | Dachen Zhuyin keys       | add a symbol                             | start a word                                                                                                |
 | Enter                    | commit the highlighted candidate         | passes through                                                                                              |
-| Shift+1..9 (`!@#$%^&*(`) | commit the Nth of the page               | passes through                                                                                              |
+| Shift+1..4 (`!@#$`)      | commit the Nth of the page               | passes through                                                                                              |
 | Tab / ↓, Shift-Tab / ↑   | move the highlight                       | passes through                                                                                              |
 | → / ←, PageDown / PageUp | turn the page                            | passes through                                                                                              |
 | Esc                      | cancel                                   | passes through                                                                                              |

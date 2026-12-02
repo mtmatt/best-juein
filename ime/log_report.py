@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 import engine as eg  # noqa: E402
 
 LOG = os.path.join(eg.HERE, "data", "personal", "ime_log.jsonl")
-PAGE = 9
+PAGE = 4  # candidates per page (pageSize in ime/macos/InputController.swift)
 PICK_KEYS = set("!@#$%^&*(")
 MOVE_KEYS = {"⇥", "⇤", "↓", "↑"}
 PAGE_KEYS = {"→", "←"}

@@ -41,7 +41,9 @@ import engine as eg  # noqa: E402
 SUPPORT = os.path.expanduser("~/Library/Application Support/BestJuein")
 SOCKET = os.path.join(SUPPORT, "engine.sock")
 LOG = os.path.join(eg.HERE, "data", "personal", "ime_log.jsonl")
-MAX_CANDIDATES = 90  # ten pages of nine
+# Every character of the most crowded syllable (ㄧˋ: 132, rare ones past
+# the 130th) must be reachable once its Zhuyin is typed in full.
+MAX_CANDIDATES = 400
 SAVE_EVERY = 20
 
 
