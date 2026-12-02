@@ -132,11 +132,16 @@ def segmentations(symbols, limit=256):
     the group's last symbol (initial < medial < final < tone); a tone mark
     never starts a group. ㄨㄛˇㄇ → (ㄨㄛˇ, ㄇ) or (ㄨ, ㄛˇ, ㄇ).
 
-    The cost counts the symbols that could have joined the previous group but
-    start a new one instead: extra symbols are read first as more of the
-    character before (ㄍㄣˉ is 跟 before 感恩). Returns [(groups, cost)].
+    When a tone was typed (the user is spelling syllables out), the cost
+    counts the symbols that could have joined the previous group but start a
+    new one instead, so extra symbols read first as more of the character
+    before (ㄍㄣˉ is 跟 before 感恩). Without a tone the splits cost the same
+    and the ranking decides: ㄇㄧ must find 沒有 as readily as 米 (measured
+    from the IME log: with the cost, abbreviations like ㄇㄧ, ㄌㄨ, ㄊㄢ put
+    沒有, 另外, 圖案 past the first page). Returns [(groups, cost)].
     """
     out = []
+    spelled_out = any(category(sym) == 3 for sym in symbols)
 
     def walk(i, groups, cost):
         if len(out) >= limit:
@@ -149,10 +154,12 @@ def segmentations(symbols, limit=256):
         if can_join:
             walk(i + 1, groups[:-1] + [groups[-1] + sym], cost)
         if category(sym) != 3:
-            walk(i + 1, groups + [sym], cost + can_join)
+            walk(i + 1, groups + [sym], cost + (can_join and spelled_out))
 
     walk(0, [], 0)
-    return sorted(out, key=lambda x: x[1])
+    # Fewer characters first among equal costs: the first few splits (word
+    # joins use 16) stay the plausible ones when typing without tones.
+    return sorted(out, key=lambda x: (x[1], len(x[0])))
 
 
 ENGLISH_MIN_COUNT = 2  # sightings before a learned English term becomes a candidate
@@ -795,18 +802,28 @@ class Engine:
 
         ranked = sorted(cands, key=key, reverse=True)
         top = len(ranked) if self.exact_top is None else min(self.exact_top, len(ranked))
-        if self.lm and any(w in self._lm_bounds for w in ranked[:top]):
-            cut_cost = cands[ranked[top - 1]] if self.exact_top is not None and top > 0 else 99
-            fixed = [key(w) for w in ranked if w not in self._lm_bounds]
-            floor = fixed[top - 1] if len(fixed) >= top else None
-            eligible = [
-                w for w in ranked
+
+        def bounded_reaching_page(cut_cost):
+            """Still-bounded words (within cut_cost) whose upper bound reaches
+            the top-th settled key (exact LM or unscored): the only ones that
+            can still change page one, since an exact score never exceeds its
+            bound."""
+            ordered = sorted(cands, key=key, reverse=True)
+            settled = [key(w) for w in ordered if w not in self._lm_bounds]
+            floor = settled[top - 1] if len(settled) >= top else None
+            return [
+                w for w in ordered
                 if w in self._lm_bounds
                 and cands[w] <= cut_cost
                 and (floor is None or key(w) >= floor)
             ]
+
+        if self.lm and any(w in self._lm_bounds for w in ranked[:top]):
+            cut_cost = cands[ranked[top - 1]] if self.exact_top is not None and top > 0 else 99
+            eligible = bounded_reaching_page(cut_cost)
             if self.exact_top is not None and self.prefix_budget is not None and eligible:
-                # Single-pass budgeted tree scoring: allocate up to `prefix_budget`
+                # Budgeted tree scoring, then a second pass for whatever page-one
+                # contenders the budget missed. The budget allocates up to `prefix_budget`
                 # unique trie prefixes across BOTH cached and uncached multi-token
                 # candidates (ordered by first-token LM + frequency prior). When
                 # post-key-1 precompute already covered the top prefixes, zero GPU
@@ -846,6 +863,12 @@ class Engine:
                         if all(tuple(s[:d]) in avail for d in range(1, len(s))):
                             to_score.append(w)
                 score_now(to_score)
+                # Second pass, only when needed: a word the budget left out
+                # still belongs on page one if its bound reaches the page.
+                # Scoring those keeps page one's words exact (their order up
+                # to batch noise); without it they fell to the frequency tier
+                # (進度 for ㄐㄉ went from 3rd to 33rd).
+                score_now(bounded_reaching_page(cut_cost))
                 ranked = sorted(cands, key=lambda w: key(w, allow_bounds=False), reverse=True)
             else:
                 score_now(eligible)
