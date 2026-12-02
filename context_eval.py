@@ -119,10 +119,15 @@ def sentence_text(sent):
 class ContextLM:
     """Causal LM holding a KV cache of the context; scores many candidates at once."""
 
-    def __init__(self, model_id, chunk, cache_limit_mb):
+    _TREE_BUCKETS = (4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
+    _MAX_PREFIX_CACHE = 192
+
+    def __init__(self, model_id, chunk, cache_limit_mb, quantize_bits=None, group_size=64):
         import resource
 
         import mlx.core as mx
+        import mlx.nn as nn
+        import numpy as np
 
         # mlx_lm raises the open-file limit to (2048, 4096) on import, which
         # fails in a shell whose hard limit is lower; clamp it to that limit.
@@ -144,11 +149,94 @@ class ContextLM:
         # every new batch shape and pushes the machine into swap.
         mx.set_cache_limit(cache_limit_mb * 1024 * 1024)
         self.mx = mx
+        self.np = np
         self.model, self.tokenizer = load(model_id)
+        if quantize_bits is not None:
+            already_q = any(
+                isinstance(m, nn.QuantizedLinear) for _, m in self.model.named_modules()
+            )
+            if not already_q:
+                nn.quantize(self.model, group_size=group_size, bits=quantize_bits)
+                mx.eval(self.model.parameters())
         self.chunk = chunk
         self.cache = None
         self.last_logprobs = None
+        self._last_lp_np = None
         self._ids = {}
+        self._prefix_lp = {}  # tuple(tok_ids) -> np.ndarray(float16, [V])
+        self._k_buf = None
+        self._v_buf = None
+        self._off = 0
+        self._k_cap = 0
+        self._kv_dtype = mx.bfloat16
+        self._tree_fn = None
+        self._inv_freq = None
+        self._init_tree_kernel()
+
+    def _init_tree_kernel(self):
+        """Compile a single-pass batch=1 tree-attention kernel if the model
+        uses standard Qwen/Llama-style layers with non-traditional RoPE."""
+        mx = self.mx
+        inner = getattr(self.model, "model", None)
+        layers = getattr(inner, "layers", None) if inner is not None else None
+        if not layers or not hasattr(inner, "embed_tokens") or not hasattr(inner, "norm"):
+            return
+        attn0 = getattr(layers[0], "self_attn", None)
+        rope = getattr(attn0, "rope", None) if attn0 is not None else None
+        if (
+            rope is None
+            or getattr(rope, "traditional", False)
+            or getattr(rope, "scale", 1.0) != 1.0
+            or not hasattr(rope, "dims")
+            or not hasattr(rope, "base")
+            or not all(hasattr(attn0, a) for a in ("q_proj", "k_proj", "v_proj", "o_proj", "n_heads", "n_kv_heads", "scale"))
+        ):
+            return
+
+        n_layers = len(layers)
+        half = rope.dims // 2
+        inv_freq = 1.0 / (rope.base ** (mx.arange(0, rope.dims, 2, dtype=mx.float32) / rope.dims))
+        mx.eval(inv_freq)
+        self._inv_freq = inv_freq
+
+        def tree_forward(toks, mask_arr, cos, sin, *kvs):
+            h = inner.embed_tokens(toks)
+            for idx, layer in enumerate(layers):
+                k_ctx = kvs[idx]
+                v_ctx = kvs[n_layers + idx]
+                x = layer.input_layernorm(h)
+                attn = layer.self_attn
+                B, L, _ = x.shape
+                q = attn.q_proj(x).reshape(B, L, attn.n_heads, -1)
+                k = attn.k_proj(x).reshape(B, L, attn.n_kv_heads, -1)
+                if hasattr(attn, "q_norm"):
+                    q = attn.q_norm(q)
+                    k = attn.k_norm(k)
+                q = q.transpose(0, 2, 1, 3)
+                k = k.transpose(0, 2, 1, 3)
+                v = attn.v_proj(x).reshape(B, L, attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
+                q = mx.concatenate(
+                    [q[..., :half] * cos - q[..., half:] * sin,
+                     q[..., half:] * cos + q[..., :half] * sin],
+                    axis=-1,
+                )
+                k = mx.concatenate(
+                    [k[..., :half] * cos - k[..., half:] * sin,
+                     k[..., half:] * cos + k[..., :half] * sin],
+                    axis=-1,
+                )
+                k_all = mx.concatenate([k_ctx, k], axis=2)
+                v_all = mx.concatenate([v_ctx, v], axis=2)
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k_all, v_all, scale=attn.scale, mask=mask_arr
+                )
+                h = h + attn.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, -1))
+                h = h + layer.mlp(layer.post_attention_layernorm(h))
+            h = inner.norm(h)
+            logits = self._head(h[0]).astype(mx.float32)
+            return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+
+        self._tree_fn = mx.compile(tree_forward)
 
     def encode(self, text):
         ids = self._ids.get(text)
@@ -167,19 +255,61 @@ class ContextLM:
         logits = logits.astype(self.mx.float32)
         return logits - self.mx.logsumexp(logits, axis=-1, keepdims=True)
 
+    def clear_prefix_cache(self):
+        self._prefix_lp.clear()
+
+    def _sync_ctx_buffers(self):
+        """Expose fixed-capacity KV views (128, 256, ...) so mx.compile never
+        recompiles as context grows token by token."""
+        if not self.cache or self.cache[0].keys is None:
+            self._k_buf = None
+            self._v_buf = None
+            self._off = 0
+            self._k_cap = 0
+            return
+        off = self.cache[0].offset
+        raw_cap = self.cache[0].keys.shape[2]
+        cap = 128 if off <= 128 and raw_cap >= 128 else raw_cap
+        self._off = off
+        self._k_cap = cap
+        self._kv_dtype = self.cache[0].keys.dtype
+        if cap == raw_cap:
+            self._k_buf = [c.keys for c in self.cache]
+            self._v_buf = [c.values for c in self.cache]
+        else:
+            self._k_buf = [c.keys[..., :cap, :] for c in self.cache]
+            self._v_buf = [c.values[..., :cap, :] for c in self.cache]
+
     def reset(self, text):
         from mlx_lm.models.cache import make_prompt_cache
 
         self.cache = make_prompt_cache(self.model)
+        self._prefix_lp.clear()
         self.feed(text or "\n")  # the base model needs at least one token
 
     def feed(self, text):
         ids = self.encode(text)
         if not ids:
             return
+        self._prefix_lp.clear()
         h = self.model.model(self.mx.array([ids]), cache=self.cache)
-        self.last_logprobs = self._log_softmax(self._head(h[0, -1]))
-        self.mx.eval(self.last_logprobs)
+        lp = self._log_softmax(self._head(h[0, -1]))
+        self._sync_ctx_buffers()
+        if self._k_buf is not None:
+            self.mx.eval(lp, *self._k_buf, *self._v_buf)
+        else:
+            self.mx.eval(lp)
+        self.last_logprobs = lp
+        self._last_lp_np = self.np.array(lp, copy=False)
+
+    def warmup_tree(self, buckets=(4, 8, 12, 16)):
+        """Pre-compile the common tree-attention shapes at startup so the first
+        keystrokes do not pay Metal JIT compilation latency."""
+        if self._tree_fn is None or self._k_buf is None:
+            return
+        for b in buckets:
+            self._eval_prefixes([(i,) for i in range(1, b + 1)])
+            self._prefix_lp.clear()
 
     def _expanded_cache(self, batch):
         from mlx_lm.models.cache import KVCache
@@ -214,13 +344,95 @@ class ContextLM:
             out.append(kc)
         return out
 
-    def score_tree(self, phrases):
-        """score(), computed over a trie of the phrases' tokens.
+    def _eval_prefixes(self, prefixes):
+        """Run one compiled batch=1 tree-attention pass for every prefix in
+        `prefixes` not yet cached in `_prefix_lp` (plus any required ancestors).
+        Returns the number of trie nodes evaluated on GPU."""
+        missing = [p for p in prefixes if p not in self._prefix_lp]
+        if not missing:
+            return 0
+        nodes = []
+        node_id = {}
+        for p in missing:
+            for d in range(1, len(p) + 1):
+                anc = p[:d]
+                if anc not in node_id:
+                    node_id[anc] = len(nodes)
+                    nodes.append(anc)
+        M = len(nodes)
+        M_pad = next((b for b in self._TREE_BUCKETS if b >= M), ((M + 31) // 32) * 32)
+        off = self._off
+        cap = self._k_cap
+        np = self.np
+        mx = self.mx
 
-        Phrases sharing a token prefix (可能, 可逆) share its forward pass: each
-        level feeds one token per distinct prefix, so the context is copied
-        once per prefix instead of once per phrase, and nothing is padded.
-        """
+        tok_arr = np.zeros((1, M_pad), dtype=np.int32)
+        pos_arr = np.full(M_pad, off, dtype=np.int32)
+        mask_np = np.zeros((1, 1, M_pad, cap + M_pad), dtype=np.bool_)
+        mask_np[0, 0, :, :off] = True
+        for i, p in enumerate(nodes):
+            tok_arr[0, i] = p[-1]
+            pos_arr[i] = off + len(p) - 1
+            for d in range(1, len(p) + 1):
+                mask_np[0, 0, i, cap + node_id[p[:d]]] = True
+        for i in range(M, M_pad):
+            mask_np[0, 0, i, cap + i] = True
+
+        toks = mx.array(tok_arr)
+        mask_arr = mx.array(mask_np)
+        pos = mx.array(pos_arr)
+        freqs = pos[:, None].astype(mx.float32) * self._inv_freq[None, :]
+        cos = mx.cos(freqs).astype(self._kv_dtype)[None, None, :, :]
+        sin = mx.sin(freqs).astype(self._kv_dtype)[None, None, :, :]
+
+        lp = self._tree_fn(toks, mask_arr, cos, sin, *self._k_buf, *self._v_buf)
+        lp16 = lp[:M].astype(mx.float16)
+        mx.eval(lp16)
+        lp_np = np.array(lp16, copy=False)
+
+        # Keep cache bounded without ever evicting nodes needed by this call.
+        overflow = len(self._prefix_lp) + M - self._MAX_PREFIX_CACHE
+        if overflow > 0:
+            keep = set(nodes)
+            for k in list(self._prefix_lp):
+                if overflow <= 0:
+                    break
+                if k not in keep:
+                    del self._prefix_lp[k]
+                    overflow -= 1
+        for i, p in enumerate(nodes):
+            self._prefix_lp[p] = lp_np[i]
+        return M
+
+    def precompute_tokens(self, token_ids):
+        """Speculatively evaluate single-token prefixes and cache their next-token
+        log-probabilities for subsequent keystrokes."""
+        if self._tree_fn is None or self._k_buf is None or not token_ids:
+            return 0
+        return self._eval_prefixes([(t,) for t in token_ids])
+
+    def has_all_prefixes(self, phrase):
+        """True if every multi-token prefix of `phrase` is already cached."""
+        if self._tree_fn is None:
+            return False
+        s = self.encode(phrase)
+        return all(tuple(s[:d]) in self._prefix_lp for d in range(1, len(s)))
+
+    def score_cached(self, phrases):
+        """Exact log P(phrase | context) for phrases whose prefixes are already
+        in `_prefix_lp` (pure CPU lookup, zero GPU work)."""
+        lp0 = self._last_lp_np
+        pfx = self._prefix_lp
+        out = []
+        for phrase in phrases:
+            s = self.encode(phrase)
+            sc = float(lp0[s[0]])
+            for d in range(1, len(s)):
+                sc += float(pfx[tuple(s[:d])][s[d]])
+            out.append(sc)
+        return out
+
+    def _score_tree_fallback(self, phrases):
         mx = self.mx
         seqs = [self.encode(p) for p in phrases]
         scores = self.last_logprobs[mx.array([s[0] for s in seqs])].tolist()
@@ -242,6 +454,30 @@ class ContextLM:
             depth += 1
         return scores
 
+    def score_tree(self, phrases):
+        """score(), computed over a trie of the phrases' tokens.
+
+        Uses a single compiled batch=1 tree-attention pass over all uncached
+        trie prefixes (zero KV-cache copying) and caches per-prefix next-token
+        log-probabilities across keystrokes of the same context.
+        """
+        if not phrases:
+            return []
+        if self._tree_fn is None or self._k_buf is None:
+            return self._score_tree_fallback(phrases)
+        needed = []
+        seen = set()
+        for phrase in phrases:
+            s = self.encode(phrase)
+            for d in range(1, len(s)):
+                p = tuple(s[:d])
+                if p not in seen:
+                    seen.add(p)
+                    needed.append(p)
+        if needed:
+            self._eval_prefixes(needed)
+        return self.score_cached(phrases)
+
     def first_token(self, phrases):
         """(log P(first token | context), token count) for each phrase.
 
@@ -250,11 +486,16 @@ class ContextLM:
         ones, since each further token only lowers it.
         """
         seqs = [self.encode(p) for p in phrases]
-        firsts = self.last_logprobs[self.mx.array([s[0] for s in seqs])].tolist()
+        if self._last_lp_np is not None:
+            firsts = self._last_lp_np[[s[0] for s in seqs]].tolist()
+        else:
+            firsts = self.last_logprobs[self.mx.array([s[0] for s in seqs])].tolist()
         return firsts, [len(s) for s in seqs]
 
     def score(self, phrases):
         """log P(phrase | context) for each phrase (sum over its tokens)."""
+        if self._tree_fn is not None and self._k_buf is not None:
+            return self.score_tree(phrases)
         mx = self.mx
         seqs = [self.encode(p) for p in phrases]
         scores = self.last_logprobs[mx.array([s[0] for s in seqs])].tolist()

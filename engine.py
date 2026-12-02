@@ -160,6 +160,9 @@ SEEN_LIMIT = 5000  # remembered English occurrences in context, for dedup
 ENGLISH_LIMIT = 3000  # learned terms kept; past it, ones seen only once are dropped
 OCCURRENCE_PREFIX = 16  # characters before a term that identify its occurrence
 EXACT_TOP = 9  # candidates ranked exactly (one page); the rest by an upper bound
+PREFIX_BUDGET = 12  # max unique trie prefixes scored per keystroke in fast mode
+PRECOMPUTE_PREFIXES = 16  # top 1st-token prefixes speculatively precomputed after key 1
+QUANTIZE_BITS = 4  # default MLX weight quantization for ContextLM (None = full precision)
 # Each scoring round covers this many pages of bounded words: a forward pass
 # costs about the same for 1 word or 40, so fewer, larger rounds are faster.
 LOOKAHEAD = 2
@@ -401,21 +404,73 @@ class PersonalModel:
             if prev and counts.bi[(prev, word)] <= 0:
                 del counts.bi[(prev, word)]
 
-    def save(self):
-        """Write this machine's counts, then pick up the other machines'."""
+    def snapshot_for_save(self):
+        """Prepare a self-contained snapshot of this machine's counts and known
+        peer mtimes so disk/iCloud I/O can run off the main engine lock."""
         pruned = False
         if len(self.own.english) > ENGLISH_LIMIT:
             for low in [k for k, forms in self.own.english.items() if sum(forms.values()) < 2]:
                 del self.own.english[low]
                 pruned = True
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
         data = self.own.to_json()
         data["english_seen"] = list(self.seen)
-        tmp = self.path + ".tmp"
+        known_mtimes = {p: m for p, (m, _) in self._others.items()}
+        return (self.path, data, self.shared_dir, known_mtimes, pruned)
+
+    @staticmethod
+    def write_and_scan(snapshot, wait=False):
+        """Perform the blocking write and peer scan for a snapshot (no lock needed)."""
+        path, data, shared_dir, known_mtimes, pruned = snapshot
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
-        os.replace(tmp, self.path)
-        self.refresh_others(force=pruned)
+        os.replace(tmp, path)
+
+        updates = {}
+        present = set()
+        if shared_dir and os.path.isdir(shared_dir):
+            mine = os.path.basename(path)
+            names = set(os.listdir(shared_dir))
+            for name in list(names):
+                real = evicted_name(name)
+                if real and real != mine and SHARED_FILE.fullmatch(real):
+                    other = os.path.join(shared_dir, real)
+                    if fetch_from_icloud(other, wait=wait) and os.path.exists(other):
+                        names.add(real)
+            for name in names:
+                other = os.path.join(shared_dir, name)
+                if name == mine or not SHARED_FILE.fullmatch(name):
+                    continue
+                try:
+                    mtime = os.path.getmtime(other)
+                    present.add(other)
+                    if known_mtimes.get(other) == mtime:
+                        continue
+                    with open(other, encoding="utf-8") as f:
+                        updates[other] = (mtime, Counts.from_json(json.load(f)))
+                except (OSError, ValueError, AttributeError, TypeError):
+                    continue
+        removed = set(known_mtimes) - present
+        return (updates, removed, pruned)
+
+    def apply_others(self, scan_result):
+        """Merge peer updates from `write_and_scan` back under lock; returns
+        whether summed counts changed."""
+        updates, removed, pruned = scan_result
+        changed = pruned or bool(updates) or bool(removed)
+        for p in removed:
+            self._others.pop(p, None)
+        self._others.update(updates)
+        if changed:
+            self._sum()
+        return changed
+
+    def save(self):
+        """Write this machine's counts, then pick up the other machines'."""
+        snapshot = self.snapshot_for_save()
+        result = self.write_and_scan(snapshot, wait=False)
+        self.apply_others(result)
 
     def bootstrap(self, messages_path, readings, occ):
         """Seed the counts from the user's past messages (segmented by the lexicon)."""
@@ -430,7 +485,7 @@ class PersonalModel:
                     prev = None
 
 
-def load_lm(model_id="Qwen/Qwen3-0.6B-Base", mlx_cache_mb=512):
+def load_lm(model_id="Qwen/Qwen3-0.6B-Base", mlx_cache_mb=512, quantize_bits=QUANTIZE_BITS):
     """The context LM, from the local Hugging Face cache without asking the
     network whether it changed (about 1 s faster, and works offline); online
     only when it is not cached yet."""
@@ -440,19 +495,22 @@ def load_lm(model_id="Qwen/Qwen3-0.6B-Base", mlx_cache_mb=512):
     os.environ["HF_HUB_OFFLINE"] = "1"
     hub.HF_HUB_OFFLINE = True  # read at import time; set it for this process too
     try:
-        return ce.ContextLM(model_id, 64, mlx_cache_mb)
+        return ce.ContextLM(model_id, 64, mlx_cache_mb, quantize_bits=quantize_bits)
     except LocalEntryNotFoundError:  # not in the cache: fetch it once
         os.environ.pop("HF_HUB_OFFLINE", None)
         hub.HF_HUB_OFFLINE = False
-        return ce.ContextLM(model_id, 64, mlx_cache_mb)
+        return ce.ContextLM(model_id, 64, mlx_cache_mb, quantize_bits=quantize_bits)
 
 
 class Engine:
     def __init__(self, personal, model_id="Qwen/Qwen3-0.6B-Base", use_lm=True,
                  top_k=50, weights=(0.7, 0.1, 0.2), mlx_cache_mb=512,
-                 exact_top=EXACT_TOP, swaps=True):
+                 exact_top=EXACT_TOP, swaps=True, quantize_bits=QUANTIZE_BITS,
+                 prefix_budget=PREFIX_BUDGET):
         """exact_top: how many leading candidates get exact LM scores (None:
-        all); swaps: also offer words found by swapping two adjacent keys."""
+        all); swaps: also offer words found by swapping two adjacent keys;
+        quantize_bits: MLX weight quantization (default 4, None for full precision);
+        prefix_budget: cap on unique trie prefixes per keystroke (None: exhaustive)."""
         self.occ = cs.load_occ(os.path.join(LEXICON, "phrase.occ"))
         self.readings = cs.load_readings(
             os.path.join(LEXICON, "BPMFMappings.txt"), os.path.join(LEXICON, "BPMFBase.txt")
@@ -462,16 +520,30 @@ class Engine:
         self.weights = weights
         self.exact_top = exact_top
         self.swaps = swaps
+        self.prefix_budget = prefix_budget
         # key0 (first symbol of each char) -> [(word, reading)], every lexicon
         # word in Traditional characters: a word with no corpus frequency still
         # shows, ranked low; simplified and rare forms never do.
         self.index = collections.defaultdict(list)
+        # First Zhuyin symbol -> {lead char of 2+ char words: max corpus occ},
+        # used to pick which 1st-token prefixes to precompute after key 1.
+        self._sym_lead_occ = collections.defaultdict(dict)
         for word, rs in self.readings.items():
             if not is_traditional(word):
                 continue
+            occ_w = self.occ.get(word, 0)
             for r in rs:
                 self.index[tuple(s[0] for s in r)].append((word, r))
-        self.lm = load_lm(model_id, mlx_cache_mb) if use_lm else None
+                if len(word) >= 2:
+                    leads = self._sym_lead_occ[r[0][0]]
+                    ch0 = word[0]
+                    if occ_w > leads.get(ch0, -1):
+                        leads[ch0] = occ_w
+        self.lm = (
+            load_lm(model_id, mlx_cache_mb, quantize_bits=quantize_bits)
+            if use_lm
+            else None
+        )
         self.context = ""
         self.prev = None
         # One HistoryEntry per piece of context since the last re-prime, for
@@ -480,7 +552,13 @@ class Engine:
         self.pieces = {}  # composed candidate -> the lexicon words it joins
         self._lm_scores = {}  # word -> exact log P(word | context)
         self._lm_bounds = {}  # word -> upper bound of it, until scored exactly
+        # Structural match cache (groups -> [(word, quality)]) is static and
+        # never cleared; _matches holds frequency-sorted tuples and is
+        # invalidated only for key0 buckets touched by a commit/undo.
+        self._raw_matches = {}
         self._matches = {}
+        self._matches_by_key0 = collections.defaultdict(set)
+        self._sym_lead_toks = {}  # lazy sym -> [(tok_id, ch0, max_occ)]
         # Terms counted when typed, with the commit number they were typed at,
         # whose occurrence the text before the cursor has not shown yet: that
         # sighting must not count again. Forgotten after TYPED_MEMORY commits.
@@ -490,14 +568,32 @@ class Engine:
         self.english = load_english(MESSAGES)
         if self.lm:
             self.lm.reset("")
+            self.lm.warmup_tree()
 
     def attach_lm(self, lm):
         """Start ranking with `lm` (loaded after the engine started serving)."""
         self.lm = lm
+        self._sym_lead_toks.clear()
         self._forget_scores()
         lm.reset(self.context[-CLIENT_CONTEXT_CHARS:])
 
     # ------------------------------------------------------------ candidates
+
+    def _invalidate_matches(self, pieces=None):
+        """Drop frequency-sorted `_matches` entries affected by `pieces`
+        (or all entries when `pieces is None`), keeping static `_raw_matches`."""
+        if pieces is None:
+            self._matches.clear()
+            self._matches_by_key0.clear()
+            return
+        key0s = {
+            tuple(s[0] for s in r)
+            for piece in pieces
+            for r in self.readings.get(piece, ())
+        }
+        for key0 in key0s:
+            for groups in self._matches_by_key0.pop(key0, ()):
+                self._matches.pop(groups, None)
 
     def _match(self, groups):
         """Words whose i-th syllable matches groups[i], best first.
@@ -512,29 +608,38 @@ class Engine:
         hit = self._matches.get(groups)
         if hit is not None:
             return hit
-        best = {}
-        for word, reading in self.index.get(tuple(g[0] for g in groups), ()):
-            quality = 0
-            for g, syl in zip(groups, reading):
-                if syl.startswith(g):
-                    continue
-                if not cs.is_subsequence(g, syl):
-                    break
-                quality = 1
-            else:
-                best[word] = min(best.get(word, 1), quality)
+        key0 = tuple(g[0] for g in groups)
+        raw = self._raw_matches.get(groups)
+        if raw is None:
+            best = {}
+            for word, reading in self.index.get(key0, ()):
+                quality = 0
+                for g, syl in zip(groups, reading):
+                    if syl.startswith(g):
+                        continue
+                    if not cs.is_subsequence(g, syl):
+                        break
+                    quality = 1
+                else:
+                    best[word] = min(best.get(word, 1), quality)
+            raw = list(best.items())
+            if len(self._raw_matches) > 20000:
+                self._raw_matches.clear()
+            self._raw_matches[groups] = raw
         uni = self.personal.uni
         # A log-probability (negative), so joining more pieces costs more.
         hit = sorted(
             (
                 (w, q, math.log((self.occ.get(w, 0) or 0.5) + 100 * uni[w]) - self._log_total)
-                for w, q in best.items()
+                for w, q in raw
             ),
             key=lambda x: (x[1], -x[2]),
         )
         if len(self._matches) > 20000:
             self._matches.clear()
+            self._matches_by_key0.clear()
         self._matches[groups] = hit
+        self._matches_by_key0[key0].add(groups)
         return hit
 
     def _compose(self, groups, beam=4, max_piece=4, keep=6):
@@ -594,6 +699,35 @@ class Engine:
             found[word] = -1 if len(letters) >= 3 else 0
         return found
 
+    def precompute_for_symbol(self, sym, k=PRECOMPUTE_PREFIXES):
+        """Speculatively evaluate the top-k 1st-token prefixes for a single
+        leading Zhuyin symbol during idle time between key 1 and key 2."""
+        if not self.lm or self.lm._last_lp_np is None or k <= 0:
+            return 0
+        toks = self._sym_lead_toks.get(sym)
+        if toks is None:
+            best = {}  # tok_id -> (max_occ, ch0)
+            for ch0, occ_w in self._sym_lead_occ.get(sym, {}).items():
+                ids = self.lm.encode(ch0)
+                if not ids:
+                    continue
+                t0 = ids[0]
+                prev = best.get(t0)
+                if prev is None or occ_w > prev[0]:
+                    best[t0] = (occ_w, ch0)
+            toks = [(t0, ch0, occ_w) for t0, (occ_w, ch0) in best.items()]
+            self._sym_lead_toks[sym] = toks
+        if not toks:
+            return 0
+        lp0 = self.lm._last_lp_np
+        uni = self.personal.uni
+        ranked = sorted(
+            toks,
+            key=lambda item: float(lp0[item[0]]) + 0.30 * math.log((item[2] or 0.5) + 100 * uni[item[1]]),
+            reverse=True,
+        )
+        return self.lm.precompute_tokens([item[0] for item in ranked[:k]])
+
     def rank(self, symbols):
         """Ranked candidates and timings in ms: {'total', 'lm', 'scored'}."""
         t0 = time.perf_counter()
@@ -616,21 +750,31 @@ class Engine:
                 firsts, lengths = self.lm.first_token(fresh)
                 for w, lp, n in zip(fresh, firsts, lengths):
                     (self._lm_scores if n == 1 else self._lm_bounds)[w] = lp
+            # Resolve any bounded words whose prefixes are already cached (0 GPU work).
+            free = [w for w in scored if w in self._lm_bounds and self.lm.has_all_prefixes(w)]
+            if free:
+                for w, lp in zip(free, self.lm.score_cached(free)):
+                    self._lm_scores[w] = lp
+                    del self._lm_bounds[w]
             lm_ms += time.perf_counter() - t
 
         a, b, c = self.weights
         total = self.personal.total
         prev_n = uni[self.prev] if self.prev else 0
 
-        def key(w):
+        def key(w, allow_bounds=True):
             # Typed-in-order matches first; within them the LM mixture, then
-            # the rest by frequency. A word not scored exactly yet uses the
-            # upper bound of its LM score.
+            # the rest by frequency. Before scoring, bounded words use their
+            # first-token upper bound; after a budgeted pass, remaining
+            # unscored words fall back to the frequency tier so loose upper
+            # bounds never outrank exact LM scores.
             freq = math.log(self.occ.get(w, 0) or 0.5)
             if not self.lm or w not in scored_set:
                 return (-cands[w], 0, uni[w], freq)
             lp = self._lm_scores.get(w)
             if lp is None:
+                if not allow_bounds:
+                    return (-cands[w], 0, uni[w], freq)
                 lp = self._lm_bounds[w]
             p = a * math.exp(lp)
             if total:
@@ -639,18 +783,10 @@ class Engine:
                 p += c * self.personal.bi[(self.prev, w)] / prev_n
             return (-cands[w], 1, math.log(p), freq)
 
-        # Branch and bound: score exactly only the words that can reach the
-        # first `exact_top` places. An exact score never exceeds its bound, so
-        # once those places all hold exact scores no other word can overtake
-        # them: the first page is exactly what scoring everything gives (up to
-        # bf16 noise between batches). Places past it keep the bound order.
-        # Round 1 scores the bounded words among the first LOOKAHEAD pages.
-        # Round 2, if still needed, scores every bounded word whose bound
-        # reaches the `exact_top`-th best fixed (exact or unscored) key: none
-        # below it can enter the page, so two rounds always suffice, and each
-        # round is one forward pass per token level whatever its size.
         def score_now(words):
             nonlocal lm_ms
+            if not words:
+                return
             t = time.perf_counter()
             for w, lp in zip(words, self.lm.score_tree(words)):
                 self._lm_scores[w] = lp
@@ -658,19 +794,62 @@ class Engine:
             lm_ms += time.perf_counter() - t
 
         ranked = sorted(cands, key=key, reverse=True)
-        top = len(ranked) if self.exact_top is None else self.exact_top
-        for round_ in (1, 2):
-            if not any(w in self._lm_bounds for w in ranked[:top]):
-                break
-            if round_ == 1:
-                look = ranked[: LOOKAHEAD * top]
-                score_now([w for w in look if w in self._lm_bounds])
+        top = len(ranked) if self.exact_top is None else min(self.exact_top, len(ranked))
+        if self.lm and any(w in self._lm_bounds for w in ranked[:top]):
+            cut_cost = cands[ranked[top - 1]] if self.exact_top is not None and top > 0 else 99
+            fixed = [key(w) for w in ranked if w not in self._lm_bounds]
+            floor = fixed[top - 1] if len(fixed) >= top else None
+            eligible = [
+                w for w in ranked
+                if w in self._lm_bounds
+                and cands[w] <= cut_cost
+                and (floor is None or key(w) >= floor)
+            ]
+            if self.exact_top is not None and self.prefix_budget is not None and eligible:
+                # Single-pass budgeted tree scoring: allocate up to `prefix_budget`
+                # unique trie prefixes across BOTH cached and uncached multi-token
+                # candidates (ordered by first-token LM + frequency prior). When
+                # post-key-1 precompute already covered the top prefixes, zero GPU
+                # passes are needed.
+                lp0 = self.lm._last_lp_np
+                pfx_cache = self.lm._prefix_lp
+                pool = [
+                    w for w in scored
+                    if cands[w] <= cut_cost
+                    and (w in self._lm_bounds or (w in self._lm_scores and len(self.lm.encode(w)) > 1))
+                ]
+
+                def prio(w):
+                    s = self.lm.encode(w)
+                    flp = float(lp0[s[0]]) if lp0 is not None else self._lm_bounds.get(w, self._lm_scores[w])
+                    bi_w = self.personal.bi[(self.prev, w)] if prev_n else 0
+                    return (
+                        cands[w],
+                        -(flp + 0.30 * math.log((self.occ.get(w, 0) or 0.5) + 100 * uni[w] + 500 * bi_w)),
+                    )
+
+                pool.sort(key=prio)
+                budget_prefixes = set()
+                to_score = []
+                for w in pool:
+                    s = self.lm.encode(w)
+                    w_pfxs = {tuple(s[:d]) for d in range(1, len(s))}
+                    if len(budget_prefixes | w_pfxs) <= self.prefix_budget or not budget_prefixes:
+                        budget_prefixes |= w_pfxs
+                        if w in self._lm_bounds:
+                            to_score.append(w)
+                avail = budget_prefixes | set(pfx_cache)
+                to_score_set = set(to_score)
+                for w in eligible:
+                    if w not in to_score_set:
+                        s = self.lm.encode(w)
+                        if all(tuple(s[:d]) in avail for d in range(1, len(s))):
+                            to_score.append(w)
+                score_now(to_score)
+                ranked = sorted(cands, key=lambda w: key(w, allow_bounds=False), reverse=True)
             else:
-                fixed = [key(w) for w in ranked if w not in self._lm_bounds]
-                floor = fixed[top - 1] if len(fixed) >= top else None
-                score_now([w for w in ranked if w in self._lm_bounds
-                           and (floor is None or key(w) >= floor)])
-            ranked = sorted(cands, key=key, reverse=True)
+                score_now(eligible)
+                ranked = sorted(cands, key=key, reverse=True)
         t3 = time.perf_counter()
         ms = lambda x: 1000 * x  # noqa: E731
         return ranked, {"total": ms(t3 - t0), "lm": ms(lm_ms), "scored": len(scored)}
@@ -681,6 +860,8 @@ class Engine:
         """The context changed: every LM score and bound is stale."""
         self._lm_scores.clear()
         self._lm_bounds.clear()
+        if self.lm:
+            self.lm.clear_prefix_cache()
 
     def _append_context(self, text):
         """A commit's text joins the context (and counts as a commit)."""
@@ -754,7 +935,7 @@ class Engine:
             learned.append((piece, self.prev))
             self.prev = piece
         self.history.append(HistoryEntry(word, learned[0][1], learned, english))
-        self._matches.clear()  # frequency order within matches changed
+        self._invalidate_matches(pieces)
         self._append_context(word)
 
     def commit_english(self, word):
@@ -815,7 +996,7 @@ class Engine:
         self.prev = entry.prev
         self.context = self.context[: max(0, len(self.context) - len(entry.text))]
         self._forget_scores()
-        self._matches.clear()
+        self._invalidate_matches([p for p, _ in entry.learned] if entry.learned else None)
         if self.lm:
             self.lm.reset(self.context[-CLIENT_CONTEXT_CHARS:])
         return entry.text

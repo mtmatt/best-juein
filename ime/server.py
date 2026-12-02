@@ -46,24 +46,139 @@ SAVE_EVERY = 20
 
 
 class Service:
-    def __init__(self, engine, log_path):
+    def __init__(self, engine, log_path, precompute=True):
         self.engine = engine
         self.log_path = log_path
+        self.precompute_enabled = precompute
         self.lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._save_lock = threading.Lock()
         self.unsaved = 0
+        self._last_ctx = None
+        self._ctx_gen = 0
+        self._pending = 0
+        self._stopping = False
+
+        # Background save worker (keeps disk / iCloud I/O off the keystroke path).
+        self._save_event = threading.Event()
+        self._pending_snapshot = None
+        self._save_thread = threading.Thread(target=self._save_loop, daemon=True)
+        self._save_thread.start()
+
+        # Background idle precompute worker (pre-scores top 1st-token prefixes
+        # between key 1 and key 2).
+        self._precompute_event = threading.Event()
+        self._precompute_task = None  # (ctx_gen, symbol)
+        self._precompute_thread = None
+        if self.precompute_enabled:
+            self._precompute_thread = threading.Thread(
+                target=self._precompute_loop, daemon=True
+            )
+            self._precompute_thread.start()
+
+    def begin_request(self):
+        with self._state_lock:
+            self._pending += 1
+
+    def end_request(self):
+        with self._state_lock:
+            self._pending = max(0, self._pending - 1)
+
+    def _save_loop(self):
+        while True:
+            self._save_event.wait()
+            self._save_event.clear()
+            while True:
+                with self._state_lock:
+                    snapshot = self._pending_snapshot
+                    self._pending_snapshot = None
+                if snapshot is None:
+                    break
+                with self._save_lock:
+                    try:
+                        result = eg.PersonalModel.write_and_scan(snapshot, wait=False)
+                    except OSError as exc:
+                        print(f"async save failed: {exc}", flush=True)
+                        continue
+                    with self.lock:
+                        if self.engine.personal.apply_others(result):
+                            self.engine._invalidate_matches(None)
+
+    def flush_save(self):
+        """Synchronously save counts after waiting for any background write."""
+        with self._save_lock:
+            with self._state_lock:
+                self._pending_snapshot = None
+            with self.lock:
+                snapshot = self.engine.personal.snapshot_for_save()
+                self.unsaved = 0
+            result = eg.PersonalModel.write_and_scan(snapshot, wait=False)
+            with self.lock:
+                if self.engine.personal.apply_others(result):
+                    self.engine._invalidate_matches(None)
+
+    def stop_background(self):
+        with self._state_lock:
+            self._stopping = True
+            self._precompute_task = None
+        self._precompute_event.set()
+
+    def _precompute_loop(self):
+        while True:
+            self._precompute_event.wait()
+            self._precompute_event.clear()
+            with self._state_lock:
+                if self._stopping:
+                    return
+                task = self._precompute_task
+                self._precompute_task = None
+                if task is None or self._pending > 0:
+                    continue
+                gen, sym = task
+                if gen != self._ctx_gen:
+                    continue
+            if not self.lock.acquire(blocking=False):
+                continue
+            try:
+                with self._state_lock:
+                    if self._stopping or self._pending > 0 or gen != self._ctx_gen:
+                        continue
+                self.engine.precompute_for_symbol(sym)
+            except Exception as exc:  # precompute must never crash the daemon
+                print(f"precompute failed: {exc}", flush=True)
+            finally:
+                self.lock.release()
+
+    def maybe_precompute(self, req):
+        """Schedule idle key-1 prefix precomputation right after replying."""
+        if not self.precompute_enabled or self.engine.lm is None or req.get("op") != "rank":
+            return
+        symbols = req.get("symbols", "")
+        if len(symbols) != 1:
+            return
+        with self._state_lock:
+            if self._stopping or self._pending > 0:
+                return
+            self._precompute_task = (self._ctx_gen, symbols)
+        self._precompute_event.set()
 
     def handle(self, req):
         op = req.get("op")
+        if op == "save":
+            self.flush_save()
+            return {"ok": True}
         with self.lock:
             if op == "ping":
                 return {"ok": True}
-            if op == "save":
-                self.engine.personal.save()
-                self.unsaved = 0
-                return {"ok": True}
-            if req.get("context") is not None:
-                self.engine.observe_context(req["context"])
-                self.engine.set_context(req["context"])
+            ctx = req.get("context")
+            if ctx is not None and ctx != self._last_ctx:
+                prev_ctx = self.engine.context
+                self.engine.observe_context(ctx)
+                self.engine.set_context(ctx)
+                self._last_ctx = ctx
+                if self.engine.context != prev_ctx:
+                    with self._state_lock:
+                        self._ctx_gen += 1
             if op == "rank":
                 symbols = list(req.get("symbols", ""))
                 ranked, timing = self.engine.rank(symbols) if symbols else ([], {"total": 0.0})
@@ -75,6 +190,9 @@ class Service:
                 }
             if op == "commit":
                 self.engine.commit(req["word"])
+                self._last_ctx = None
+                with self._state_lock:
+                    self._ctx_gen += 1
                 self.unsaved += 1
                 if self.log_path and isinstance(req.get("log"), dict):
                     entry = {"ts": int(time.time() * 1000), "word": req["word"], **req["log"]}
@@ -84,27 +202,44 @@ class Service:
                     except OSError as exc:  # logging must not stop learning
                         print(f"log write failed: {exc}", flush=True)
                 if self.unsaved >= SAVE_EVERY:
-                    self.engine.personal.save()
+                    snapshot = self.engine.personal.snapshot_for_save()
                     self.unsaved = 0
+                    with self._state_lock:
+                        self._pending_snapshot = snapshot
+                    self._save_event.set()
                 return {"ok": True}
             if op == "commit_text":
                 self.engine.commit_text(req.get("text", ""))
+                self._last_ctx = None
+                with self._state_lock:
+                    self._ctx_gen += 1
                 return {"ok": True}
             if op == "commit_english":
                 self.engine.commit_english(req.get("word", ""))
+                self._last_ctx = None
+                with self._state_lock:
+                    self._ctx_gen += 1
                 return {"ok": True}
         return {"ok": False, "error": f"unknown op {op!r}"}
 
 
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
+        service = self.server.service
         for line in self.rfile:
+            req = None
+            service.begin_request()
             try:
-                reply = self.server.service.handle(json.loads(line))
+                req = json.loads(line)
+                reply = service.handle(req)
             except Exception as exc:  # one bad request must not kill the daemon
                 reply = {"ok": False, "error": repr(exc)}
+            finally:
+                service.end_request()
             self.wfile.write((json.dumps(reply, ensure_ascii=False) + "\n").encode())
             self.wfile.flush()
+            if req is not None:
+                service.maybe_precompute(req)
 
 
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -116,6 +251,9 @@ def main():
     ap.add_argument("--socket", default=SOCKET)
     ap.add_argument("--no-lm", action="store_true")
     ap.add_argument("--no-log", action="store_true", help="do not record commits")
+    ap.add_argument("--bf16", action="store_true", help="keep LM weights in full precision (no 4-bit)")
+    ap.add_argument("--exact", action="store_true", help="disable prefix budget (score all page-1 candidates)")
+    ap.add_argument("--no-precompute", action="store_true", help="disable idle key-1 prefix precomputation")
     ap.add_argument(
         "--personal", help="personal counts JSON (default: as configured, see ime/sync.py)"
     )
@@ -164,25 +302,36 @@ def main():
     log(f"personal counts: {personal.path}; loading the lexicon…")
     # Serve as soon as the lexicon is in: frequency ranking first, the LM's
     # once it has loaded (in the background, a second or two later).
-    engine = eg.Engine(personal, use_lm=False)
-    service = Service(engine, None if args.no_log else LOG)
+    engine = eg.Engine(
+        personal,
+        use_lm=False,
+        prefix_budget=None if args.exact else eg.PREFIX_BUDGET,
+    )
+    service = Service(
+        engine,
+        None if args.no_log else LOG,
+        precompute=not args.no_precompute and not args.no_lm,
+    )
 
     server = Server(args.socket, Handler)
     server.service = service
 
     def shutdown(*_):
-        with service.lock:
-            personal.save()
+        service._stopping = True
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     def load_and_attach_lm():
         try:
-            lm = eg.load_lm()
+            lm = eg.load_lm(quantize_bits=None if args.bf16 else eg.QUANTIZE_BITS)
+            lm.reset("")
+            lm.warmup_tree()
         except Exception as exc:  # keep serving with frequency ranking
             log(f"the LM did not load ({exc!r}); ranking by frequency only")
             return
         with service.lock:
             engine.attach_lm(lm)
+            with service._state_lock:
+                service._ctx_gen += 1
         log("LM loaded: full ranking")
 
     signal.signal(signal.SIGTERM, shutdown)
@@ -193,7 +342,8 @@ def main():
     try:
         server.serve_forever()
     finally:
-        personal.save()
+        service.stop_background()
+        service.flush_save()
         server.server_close()
         if os.path.exists(args.socket):
             os.unlink(args.socket)
