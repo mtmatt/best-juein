@@ -53,19 +53,19 @@ LM has loaded (about a second more); `server.log` records each step's time.
 
 ## Keys
 
-| Key                      | Composing                          | Not composing                                                                                               |
-| ------------------------ | ---------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| Dachen Zhuyin keys       | add a symbol                       | start a word                                                                                                |
-| Enter                    | commit the highlighted candidate   | passes through                                                                                              |
-| Shift+1..9 (`!@#$%^&*(`) | commit the Nth of the page         | passes through                                                                                              |
-| Tab / ↓, Shift-Tab / ↑   | move the highlight                 | passes through                                                                                              |
-| → / ←, PageDown / PageUp | turn the page                      | passes through                                                                                              |
-| Esc                      | cancel                             | passes through                                                                                              |
-| Backspace                | delete a symbol                    | passes through                                                                                              |
-| `<` `>` `?` `:` `"` `!`  | commit, then ，。？：、！          | ，。？：、！                                                                                                |
-| `[` `]` `{` `}`          | commit, then 「」『』              | 「」『』                                                                                                    |
-| Shift+letter             | commit, then start an English word | start an English word (Rust, DMA, Qwen3); letters and digits stay English until space, punctuation or Enter |
-| Caps Lock on             | English: keys pass through         |                                                                                                             |
+| Key                      | Composing                                | Not composing                                                                                               |
+| ------------------------ | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Dachen Zhuyin keys       | add a symbol                             | start a word                                                                                                |
+| Enter                    | commit the highlighted candidate         | passes through                                                                                              |
+| Shift+1..9 (`!@#$%^&*(`) | commit the Nth of the page               | passes through                                                                                              |
+| Tab / ↓, Shift-Tab / ↑   | move the highlight                       | passes through                                                                                              |
+| → / ←, PageDown / PageUp | turn the page                            | passes through                                                                                              |
+| Esc                      | cancel                                   | passes through                                                                                              |
+| Backspace                | delete a symbol                          | passes through                                                                                              |
+| `<` `>` `?` `:` `"` `!`  | commit, then ，。？：、 (`!` is Shift+1) | ，。？：、！                                                                                                |
+| `[` `]` `{` `}`          | commit, then 「」『』                    | 「」『』                                                                                                    |
+| Shift+letter             | commit, then start an English word       | start an English word (Rust, DMA, Qwen3); letters and digits stay English until space, punctuation or Enter |
+| Caps Lock on             | English: keys pass through               |                                                                                                             |
 
 ## English terms
 
