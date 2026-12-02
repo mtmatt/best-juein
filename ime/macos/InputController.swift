@@ -390,20 +390,25 @@ final class BestJueinInputController: IMKInputController {
             Self.panel.hide()
             return
         }
-        let current = rankedFor == typed ? candidates : []
+        // While the latest key's ranking is pending, the previous one's page
+        // stays up dimmed, with nothing highlighted: a pick then takes the
+        // new ranking (see commit), not that page. On a word's first key
+        // there is no page yet, and the panel stays hidden.
+        let fresh = rankedFor == typed
+        if candidates.isEmpty && status.isEmpty { return }
         let start = (selected / pageSize) * pageSize
-        let page = Array(current.dropFirst(start).prefix(pageSize))
+        let page = Array(candidates.dropFirst(start).prefix(pageSize))
         var footer = status
-        if !current.isEmpty {
-            let pages = (current.count - 1) / pageSize + 1
+        if !candidates.isEmpty {
+            let pages = (candidates.count - 1) / pageSize + 1
             footer = "\(start / pageSize + 1)/\(pages)"
         }
         var caret = NSRect.zero
         _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &caret)
         Self.panel.show(
-            typed: typed, page: page,
-            selected: current.isEmpty ? nil : selected - start,
-            footer: footer, caret: caret)
+            page: page,
+            selected: fresh && !candidates.isEmpty ? selected - start : nil,
+            stale: !fresh, footer: footer, caret: caret)
     }
 
     /// Up to 200 characters before the cursor, "" at the start of a document,

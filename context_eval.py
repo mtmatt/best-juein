@@ -390,10 +390,12 @@ class ContextLM:
         mx.eval(lp16)
         lp_np = np.array(lp16, copy=False)
 
-        # Keep cache bounded without ever evicting nodes needed by this call.
+        # Keep cache bounded without ever evicting nodes needed by this call:
+        # the new ones and every requested prefix with its ancestors, cached
+        # or not.
         overflow = len(self._prefix_lp) + M - self._MAX_PREFIX_CACHE
         if overflow > 0:
-            keep = set(nodes)
+            keep = set(nodes) | {p[:d] for p in prefixes for d in range(1, len(p) + 1)}
             for k in list(self._prefix_lp):
                 if overflow <= 0:
                     break
@@ -410,6 +412,11 @@ class ContextLM:
         if self._tree_fn is None or self._k_buf is None or not token_ids:
             return 0
         return self._eval_prefixes([(t,) for t in token_ids])
+
+    def has_tree_kernel(self):
+        """Whether score_tree and _eval_prefixes run the compiled tree pass
+        (a context is fed and the kernel built)."""
+        return self._tree_fn is not None and self._k_buf is not None
 
     def has_all_prefixes(self, phrase):
         """True if every multi-token prefix of `phrase` is already cached."""

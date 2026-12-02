@@ -1,7 +1,9 @@
 import Cocoa
 
-/// A borderless panel under the caret: the typed Zhuyin on the first line,
-/// one page of candidates on the second, the highlighted one inverted.
+/// A borderless panel under the caret: one page of candidates, one a line,
+/// the highlighted one inverted, then the page number or a status. The typed
+/// Zhuyin is not repeated: the marked text shows it, and a long one made the
+/// panel as wide as itself.
 final class CandidatePanel {
     private let panel: NSPanel
     private let label = NSTextField(labelWithString: "")
@@ -35,23 +37,23 @@ final class CandidatePanel {
     }
 
     /// - Parameters:
-    ///   - typed: the Zhuyin typed so far
     ///   - page: the candidates of the current page
     ///   - selected: index into `page` to highlight, or nil
+    ///   - stale: the page answers an earlier key: drawn dimmed
     ///   - footer: e.g. "1/3", or a status such as "載入中…"
     ///   - caret: the caret's rectangle in screen coordinates
-    func show(typed: String, page: [String], selected: Int?, footer: String, caret: NSRect) {
+    func show(page: [String], selected: Int?, stale: Bool, footer: String, caret: NSRect) {
         let text = NSMutableAttributedString()
         let dim: [NSAttributedString.Key: Any] = [
             .foregroundColor: NSColor.secondaryLabelColor,
             .font: NSFont.systemFont(ofSize: 13),
         ]
-        text.append(NSAttributedString(string: typed + "\n", attributes: dim))
         for (i, word) in page.enumerated() {
+            if i > 0 { text.append(NSAttributedString(string: "\n")) }
             let number = NSAttributedString(string: "⇧\(i + 1) ", attributes: dim)
             var attrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 16),
-                .foregroundColor: NSColor.labelColor,
+                .foregroundColor: stale ? NSColor.tertiaryLabelColor : NSColor.labelColor,
             ]
             if i == selected {
                 attrs[.backgroundColor] = NSColor.selectedContentBackgroundColor
@@ -59,9 +61,9 @@ final class CandidatePanel {
             }
             text.append(number)
             text.append(NSAttributedString(string: word, attributes: attrs))
-            text.append(NSAttributedString(string: "   "))
         }
         if !footer.isEmpty {
+            if !page.isEmpty { text.append(NSAttributedString(string: "\n")) }
             text.append(NSAttributedString(string: footer, attributes: dim))
         }
         label.attributedStringValue = text

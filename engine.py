@@ -169,6 +169,14 @@ OCCURRENCE_PREFIX = 16  # characters before a term that identify its occurrence
 EXACT_TOP = 9  # candidates ranked exactly (one page); the rest by an upper bound
 PREFIX_BUDGET = 12  # max unique trie prefixes scored per keystroke in fast mode
 PRECOMPUTE_PREFIXES = 16  # top 1st-token prefixes speculatively precomputed after key 1
+LM_BEAM = 8  # partial texts kept per position when the LM joins words (_lm_compose)
+LM_KEEP = 8  # joined texts it offers per split
+LM_SPLITS = 2  # splits of the typed symbols it joins words for
+# Characters it joins for: from 3 (for two, a join such as 剪面 can outscore
+# the lexicon's 見面 at the same cost), up to 6 (each one costs a tree pass or
+# two: 7 took ~230 ms a key).
+LM_GROUPS = range(3, 7)
+LM_CHAR_SHARE = 0.02  # a character it joins: this share of its commonest homophone's frequency
 QUANTIZE_BITS = 4  # default MLX weight quantization for ContextLM (None = full precision)
 # Each scoring round covers this many pages of bounded words: a forward pass
 # costs about the same for 1 word or 40, so fewer, larger rounds are faster.
@@ -546,6 +554,21 @@ class Engine:
                     ch0 = word[0]
                     if occ_w > leads.get(ch0, -1):
                         leads[ch0] = occ_w
+        # Characters _lm_compose may join: those at least LM_CHAR_SHARE as
+        # frequent as the commonest character of one of their readings. The
+        # LM, trained mostly on Simplified text, would otherwise pick 气 for
+        # 氣 and 后 for 後 (Big5 has both; Taiwanese text uses the second).
+        commonest = collections.Counter()
+        for word, rs in self.readings.items():
+            if len(word) == 1:
+                for r in rs:
+                    commonest[r[0]] = max(commonest[r[0]], self.occ.get(word, 0))
+        self._joinable = {
+            word
+            for word, rs in self.readings.items()
+            if len(word) == 1
+            and any(self.occ.get(word, 0) >= LM_CHAR_SHARE * commonest[r[0]] > 0 for r in rs)
+        }
         self.lm = (
             load_lm(model_id, mlx_cache_mb, quantize_bits=quantize_bits)
             if use_lm
@@ -566,6 +589,7 @@ class Engine:
         self._matches = {}
         self._matches_by_key0 = collections.defaultdict(set)
         self._sym_lead_toks = {}  # lazy sym -> [(tok_id, ch0, max_occ)]
+        self._first_tok = {}  # word -> (its first LM token, whether it has more)
         # Terms counted when typed, with the commit number they were typed at,
         # whose occurrence the text before the cursor has not shown yet: that
         # sighting must not count again. Forgotten after TYPED_MEMORY commits.
@@ -581,6 +605,7 @@ class Engine:
         """Start ranking with `lm` (loaded after the engine started serving)."""
         self.lm = lm
         self._sym_lead_toks.clear()
+        self._first_tok.clear()
         self._forget_scores()
         lm.reset(self.context[-CLIENT_CONTEXT_CHARS:])
 
@@ -677,6 +702,90 @@ class Engine:
         done = sorted((p for p in paths[n] if len(p[1]) > 1), key=lambda x: (x[2], -x[0]))
         return [("".join(pieces), pieces, quality) for _, pieces, quality in done[:keep]]
 
+    def _lm_compose(self, groups, max_piece=4):
+        """_compose led by the LM instead of frequency: a beam search over
+        the groups in which each step may extend a partial text with any
+        lexicon word matching the next groups, ranked by the LM's next-token
+        distribution after that text, so a rarer character the context calls
+        for (逼 in 你最牛逼, ㄋㄧㄗㄨㄟㄋㄧㄡㄅㄧ) is not cut by frequency.
+
+        A partial text's exact score plus the next word's first-token log-
+        probability estimates the longer text's (only an estimate: tokens can
+        merge across the join, as 想象 does); the best 2*beam estimates at
+        each position get exact scores (one tree pass) and the best `beam` of
+        those go on. Returns [(text, pieces, 0)], joins of two or more words
+        typed in order (_compose still offers the rest).
+        """
+        lm = self.lm
+        beam, keep = LM_BEAM, LM_KEEP
+        n = len(groups)
+        # ends[i]: (estimated score, text, pieces) of partial texts covering groups[:i]
+        ends = [[] for _ in range(n + 1)]
+        ends[0] = [(0.0, "", ())]
+        for i in range(n):
+            if not ends[i]:
+                continue
+            states = self._exact_best(ends[i], beam) if i else ends[i]
+            texts = [t for _, t, _ in states if t]
+            if texts:
+                lm._eval_prefixes([tuple(lm.encode(t)) for t in texts])
+            for score, text, pieces in states:
+                dist = lm._prefix_lp[tuple(lm.encode(text))] if text else lm._last_lp_np
+                for j in range(i + 1, min(n, i + max_piece) + 1):
+                    # Words of several tokens share their first token's
+                    # estimate: a rare character's first byte token is shared
+                    # by dozens. The commonest two per first token go on.
+                    sharing = collections.Counter()
+                    for word, q, _ in self._match(groups[i:j]):
+                        if q:
+                            break  # _match sorts quality 0 first, then by frequency
+                        if len(word) == 1 and word not in self._joinable:
+                            continue
+                        tok, multi = self._first_token(word)
+                        if multi:
+                            sharing[tok] += 1
+                            if sharing[tok] > 2:
+                                continue
+                        ends[j].append((score + float(dist[tok]), text + word, pieces + (word,)))
+        joins = [s for s in ends[n] if len(s[2]) > 1]  # single words: _match has them
+        return [(text, pieces, 0) for _, text, pieces in self._exact_best(joins, keep)]
+
+    def _exact_best(self, states, k):
+        """The best k (score, text, pieces) by exact LM score, taken from the
+        best 2k by the given (estimated) score; one tree pass."""
+        best = {}
+        for state in sorted(states, key=lambda s: -s[0]):
+            if state[1] not in best:
+                best[state[1]] = state
+                if len(best) == 2 * k:
+                    break
+        texts = list(best)
+        exact = self.lm.score_tree(texts)
+        ranked = sorted(zip(exact, texts), key=lambda x: -x[0])[:k]
+        return [(score, text, best[text][2]) for score, text in ranked]
+
+    @staticmethod
+    def _likely_split(groups, fewest):
+        """Whether the LM should join words for this split: one with the
+        fewest characters, or one more where a character is a lone medial
+        right after a lone initial (ㄨㄛ|ㄇ|ㄧ|ㄑ, 我們以前). Without tones
+        every split costs the same, and joins on the others (ㄐㄧ|ㄢ|ㄇㄧㄢ or
+        ㄐ|ㄧㄢ|ㄇㄧㄢ for 見面) only cost time and push real words down."""
+        if len(groups) == fewest:
+            return True
+        return len(groups) == fewest + 1 and any(
+            len(prev) == 1 and category(prev) == 0 and len(g) == 1 and category(g) == 1
+            for prev, g in zip(groups, groups[1:])
+        )
+
+    def _first_token(self, word):
+        """(the word's first LM token, whether it has more than one)."""
+        hit = self._first_tok.get(word)
+        if hit is None:
+            ids = self.lm.encode(word)
+            hit = self._first_tok[word] = (ids[0], len(ids) > 1)
+        return hit
+
     def candidates(self, symbols):
         """{candidate: cost} over every way to split the symbols into characters.
 
@@ -690,10 +799,16 @@ class Engine:
         for groups, split_cost in segs:
             for word, q, _ in self._match(groups):
                 found[word] = min(found.get(word, 99), split_cost + q)
+        lm_splits = LM_SPLITS if self.lm is not None and self.lm.has_tree_kernel() else 0
+        fewest = min(len(g) for g, _ in segs) if segs else 0
         for groups, split_cost in segs[:16]:
             if len(groups) < 2:
                 continue
-            for text, pieces, q in self._compose(groups):
+            joined = self._compose(groups)
+            if lm_splits and len(groups) in LM_GROUPS and self._likely_split(groups, fewest):
+                lm_splits -= 1
+                joined = self._lm_compose(groups) + joined
+            for text, pieces, q in joined:
                 # A lexicon word joined from pieces read some other way (不 +
                 # 會 read ㄎㄨㄞˋ, for ㄅㄨㄎ) is not that word as typed: one
                 # tier down. Unless only the tones differ (這個 is ㄓㄜˋ ㄍㄜ˙
