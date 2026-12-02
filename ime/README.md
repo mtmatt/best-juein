@@ -101,6 +101,19 @@ If both Macs already learned from the same `data/personal/messages.jsonl`,
 enable sync on one with its counts and start the other from an empty
 `model.json` (move it away first), or those messages count twice.
 
+## Typing report
+
+```bash
+.venv/bin/python ime/log_report.py [--days N] [--now]
+```
+
+summarises `data/personal/ime_log.jsonl` for the last N whole days (yesterday
+by default; `--now` ends the window at this moment) next to the N days
+before: first-candidate hits, how much of each word was typed (first symbol
+per character, mixed, spelled out), keys per character, how words were
+picked, Backspace use, latency, and the worst-ranked words. It quotes what you
+typed, so keep its output out of the repository (`results/` is ignored).
+
 ## Uninstall
 
 Remove it from Input Sources, then:
