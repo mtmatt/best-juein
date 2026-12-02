@@ -21,6 +21,7 @@ Self-test (correctness and latency, no UI):
 
 import argparse
 import collections
+import itertools
 import json
 import math
 import os
@@ -180,6 +181,12 @@ LM_MIN_GROUPS = 3
 LM_MAX_ABBREVIATED_GROUPS = 6
 LM_CHAR_SHARE = 0.02  # a character it joins: this share of its commonest homophone's frequency
 LM_READING_SHARE = 0.005  # and a reading it joins it with: this share of the character's use in words
+# A word chosen before for the same Zhuyin: its score gains PICK_BONUS *
+# log(1 + times chosen) nats (one pick ~2, three ~4), for input of at least
+# PICK_MIN_SYMBOLS symbols; shorter abbreviations (ㄓㄉ) mean too many things.
+PICK_BONUS = 3.0
+PICK_MIN_SYMBOLS = 3
+PHRASE_READINGS = 16  # readings indexed per learned phrase (its pieces' combined, commonest first)
 QUANTIZE_BITS = 4  # default MLX weight quantization for ContextLM (None = full precision)
 # Each scoring round covers this many pages of bounded words: a forward pass
 # costs about the same for 1 word or 40, so fewer, larger rounds are faster.
@@ -212,18 +219,23 @@ def overlap(old, new):
     return 0
 
 
-class HistoryEntry(collections.namedtuple("HistoryEntry", "text prev learned english")):
+class HistoryEntry(
+    collections.namedtuple("HistoryEntry", "text prev learned english pick", defaults=(None,))
+):
     """One piece of the context: its text, the previous word before it, the
-    (word, prev) pairs it taught, and whether it counted an English term."""
+    (word, prev) pairs it taught, whether it counted an English term, and the
+    (symbols, word) pick it recorded, if any."""
 
 
 class Counts:
-    """One machine's learned counts: unigram, bigram, and English term forms."""
+    """One machine's learned counts: unigram, bigram, English term forms, and
+    picks (the Zhuyin typed -> the words chosen for it)."""
 
     def __init__(self):
         self.uni = collections.Counter()
         self.bi = collections.Counter()
         self.english = collections.defaultdict(collections.Counter)
+        self.picks = collections.defaultdict(collections.Counter)
 
     @classmethod
     def from_json(cls, data):
@@ -234,6 +246,8 @@ class Counts:
             counts.bi[(prev, word)] = count
         for low, forms in data.get("english", {}).items():
             counts.english[low].update(forms)
+        for symbols, words in data.get("picks", {}).items():
+            counts.picks[symbols].update(words)
         return counts
 
     def to_json(self):
@@ -241,6 +255,7 @@ class Counts:
             "unigram": dict(self.uni),
             "bigram": {f"{p}\t{w}": c for (p, w), c in self.bi.items()},
             "english": {low: dict(forms) for low, forms in self.english.items()},
+            "picks": {symbols: dict(words) for symbols, words in self.picks.items()},
         }
 
     def add(self, other):
@@ -248,6 +263,8 @@ class Counts:
         self.bi.update(other.bi)
         for low, forms in other.english.items():
             self.english[low].update(forms)
+        for symbols, words in other.picks.items():
+            self.picks[symbols].update(words)
 
 
 SHARED_FILE = re.compile(r"model-[A-Za-z0-9-]+\.json")  # not "model-x 2.json" (sync conflicts)
@@ -328,6 +345,20 @@ class PersonalModel:
     @property
     def english(self):
         return self.summed.english
+
+    @property
+    def picks(self):
+        return self.summed.picks
+
+    def learn_pick(self, symbols, word, sign=1):
+        """Count `word` chosen for the Zhuyin `symbols` (sign -1 to undo)."""
+        for counts in (self.own, self.summed):
+            words = counts.picks[symbols]
+            words[word] += sign
+            if words[word] <= 0:
+                del words[word]
+            if not words:
+                del counts.picks[symbols]
 
     def _sum(self):
         summed = Counts()
@@ -575,6 +606,7 @@ class Engine:
                 for r in rs:
                     for ch, syl in zip(word, r):
                         used[ch][syl] += self.occ[word]
+        self._reading_use = used
         self._joinable = set()
         for word, rs in self.readings.items():
             if len(word) != 1:
@@ -608,6 +640,12 @@ class Engine:
         self._first_tok = {}  # word -> (its first LM token, whether it has more)
         self._beam_states = {}  # (whole, groups[:i]) -> _lm_compose's states at i, this context
         self._beam_steps = {}  # (whole, text, groups) -> _steps after text, this context
+        # Phrases the user committed that the lexicon lacks (站起來了, 好喔),
+        # learned whole and indexed like lexicon words: phrase -> (pieces,
+        # readings). Seeded from the personal counts.
+        self._phrases = {}
+        self._segment = ce.make_segmenter(self.readings, self.occ)
+        self.index_learned_phrases()
         # Terms counted when typed, with the commit number they were typed at,
         # whose occurrence the text before the cursor has not shown yet: that
         # sighting must not count again. Forgotten after TYPED_MEMORY commits.
@@ -629,6 +667,58 @@ class Engine:
 
     # ------------------------------------------------------------ candidates
 
+    def _readings_of(self, word):
+        """A lexicon word's readings, or a learned phrase's."""
+        hit = self.readings.get(word)
+        if hit is not None:
+            return hit
+        return self._phrases[word][1] if word in self._phrases else ()
+
+    def index_learned_phrases(self):
+        """Index every phrase in the personal counts not indexed yet: at start,
+        and when another machine's counts arrive (ime/server.py)."""
+        for word in list(self.personal.uni):
+            if word not in self.readings and word not in self._phrases:
+                self._add_phrase(word)
+
+    def _add_phrase(self, text, pieces=None):
+        """Index a learned phrase made of lexicon words, so typing it finds it
+        and its personal count ranks it (`pieces`: how it was joined, maybe
+        from learned phrases; else the lexicon's segmentation)."""
+        if (
+            text in self.readings or text in self._phrases or len(text) < 2
+            or not all(map(cs.is_cjk, text)) or not is_traditional(text)
+        ):
+            return
+        pieces = tuple(
+            q for p in (pieces or self._segment(text))
+            for q in (self._phrases[p][0] if p in self._phrases else (p,))
+        )
+        if not all(p in self.readings for p in pieces):
+            return
+        # Commonest readings first, so the cap keeps those (行 is ㄒㄧㄥˊ far
+        # more often than the lexicon's first, ㄏㄤˋ).
+        combos = itertools.islice(
+            itertools.product(*(self._readings_by_use(p) for p in pieces)), PHRASE_READINGS
+        )
+        readings = [tuple(syl for r in combo for syl in r) for combo in combos]
+        self._phrases[text] = (pieces, readings)
+        key0s = set()
+        for r in readings:
+            key0 = tuple(s[0] for s in r)
+            self.index[key0].append((text, r))
+            key0s.add(key0)
+        for groups in [g for g in self._raw_matches if tuple(x[0] for x in g) in key0s]:
+            del self._raw_matches[groups]
+        self._invalidate_matches((text,))
+
+    def _readings_by_use(self, word):
+        """A lexicon word's readings; a character's commonest in words first."""
+        rs = self.readings[word]
+        if len(word) != 1:
+            return rs
+        return sorted(rs, key=lambda r: -self._reading_use[word][r[0]])
+
     def _invalidate_matches(self, pieces=None):
         """Drop frequency-sorted `_matches` entries affected by `pieces`
         (or all entries when `pieces is None`), keeping static `_raw_matches`."""
@@ -641,7 +731,7 @@ class Engine:
         key0s = {
             tuple(s[0] for s in r)
             for piece in pieces
-            for r in self.readings.get(piece, ())
+            for r in self._readings_of(piece)
         }
         for key0 in key0s:
             for groups in self._matches_by_key0.pop(key0, ()):
@@ -702,7 +792,7 @@ class Engine:
         # collision_stats.normalize_syllable), and a group never starts with one.
         return any(
             len(r) == len(groups) and all(g in (syl, syl[:-1]) for g, syl in zip(groups, r))
-            for r in self.readings.get(word, ())
+            for r in self._readings_of(word)
         )
 
     def _reads_as(self, groups, word):
@@ -971,6 +1061,8 @@ class Engine:
         a, b, c = self.weights
         total = self.personal.total
         prev_n = uni[self.prev] if self.prev else 0
+        typed = "".join(symbols)
+        picked = self.personal.picks.get(typed, {}) if len(symbols) >= PICK_MIN_SYMBOLS else {}
 
         def key(w, allow_bounds=True):
             # Typed-in-order matches first; within them the LM mixture, then
@@ -991,7 +1083,8 @@ class Engine:
                 p += b * uni[w] / total
             if prev_n:
                 p += c * self.personal.bi[(self.prev, w)] / prev_n
-            return (-cands[w], 1, math.log(p), freq)
+            bonus = PICK_BONUS * math.log1p(picked[w]) if w in picked else 0.0
+            return (-cands[w], 1, math.log(p) + bonus, freq)
 
         def score_now(words):
             nonlocal lm_ms
@@ -1153,17 +1246,40 @@ class Engine:
     # self.history holds one HistoryEntry per piece of context since the last
     # re-prime, newest last, so undo() can take back the latest commit.
 
-    def commit(self, word):
-        """Commit a candidate: it becomes context, and its words are learned."""
+    def _pieces_of(self, word):
+        """The lexicon words a committed candidate is learned as."""
+        if word in self.readings:
+            return (word,)
+        if word in self.pieces:  # joined in the latest ranking
+            return self.pieces[word]
+        if word in self._phrases:  # a learned phrase, found as a whole
+            return self._phrases[word][0]
+        return (word,)  # an English term, or a word no ranking joined
+
+    def commit(self, word, symbols=None):
+        """Commit a candidate: it becomes context, and its words are learned.
+        With `symbols`, the Zhuyin it was typed as, that choice is recorded
+        too, so it ranks first for them next time (the daemon passes them
+        only for a word that was not ranked first: the picks stay few)."""
         learned = []
-        pieces = (word,) if word in self.readings else self.pieces.get(word, (word,))
+        pieces = self._pieces_of(word)
         english = bool(ENGLISH_WORD.fullmatch(word)) and self.observe_english(word)
         for piece in pieces:
             self.personal.learn(piece, self.prev)
             learned.append((piece, self.prev))
             self.prev = piece
-        self.history.append(HistoryEntry(word, learned[0][1], learned, english))
-        self._invalidate_matches(pieces)
+        if len(pieces) > 1:
+            # The phrase itself too, so the next time it is typed it ranks
+            # by how often it was chosen, not only its pieces.
+            self.personal.learn(word, None)
+            learned.append((word, None))
+            self._add_phrase(word, pieces)
+        pick = None
+        if symbols and len(symbols) >= PICK_MIN_SYMBOLS:
+            pick = (symbols, word)
+            self.personal.learn_pick(symbols, word)
+        self.history.append(HistoryEntry(word, learned[0][1], learned, english, pick))
+        self._invalidate_matches(pieces + (word,))
         self._append_context(word)
 
     def commit_english(self, word):
@@ -1207,6 +1323,8 @@ class Engine:
     def _unlearn(self, entry):
         for piece, piece_prev in reversed(entry.learned):
             self.personal.learn(piece, piece_prev, sign=-1)
+        if entry.pick:
+            self.personal.learn_pick(*entry.pick, sign=-1)
         if entry.english:
             self.personal.learn_english(entry.text, sign=-1)
             typed = self._typed_unseen.get(entry.text)

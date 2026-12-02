@@ -108,6 +108,12 @@ def merge_max(a, b):
         for form, v in forms.items():
             mine[form] = max(mine.get(form, 0), v)
     out["english"] = english
+    picks = {symbols: dict(words) for symbols, words in a.get("picks", {}).items()}
+    for symbols, words in b.get("picks", {}).items():
+        mine = picks.setdefault(symbols, {})
+        for word, v in words.items():
+            mine[word] = max(mine.get(word, 0), v)
+    out["picks"] = picks
     out["english_seen"] = list(dict.fromkeys(a.get("english_seen", []) + b.get("english_seen", [])))
     return out
 

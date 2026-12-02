@@ -8,7 +8,9 @@ One JSON object per line in each direction:
   {"op": "rank", "symbols": "ㄨㄇ", "context": "text before cursor" | null}
       -> {"ok": true, "candidates": [...], "total": N, "ms": 12.3}
   {"op": "commit", "word": "我們", "context": ... | null, "log": {...}}
-      -> {"ok": true}            learns the word; appends "log" to ime_log.jsonl,
+      -> {"ok": true}            learns the word (and, if log.rank is over 1,
+                                 that it was chosen for log.symbols); appends
+                                 "log" to ime_log.jsonl,
                                  with the last LOG_CONTEXT_CHARS of the text it
                                  was ranked after and the previous word
   {"op": "commit_text", "text": "，"}  -> {"ok": true}   context only
@@ -114,6 +116,7 @@ class Service:
                         continue
                     with self.lock:
                         if self.engine.personal.apply_others(result):
+                            self.engine.index_learned_phrases()
                             self.engine._invalidate_matches(None)
 
     def flush_save(self):
@@ -127,6 +130,7 @@ class Service:
             result = eg.PersonalModel.write_and_scan(snapshot, wait=False)
             with self.lock:
                 if self.engine.personal.apply_others(result):
+                    self.engine.index_learned_phrases()
                     self.engine._invalidate_matches(None)
 
     def stop_background(self):
@@ -225,7 +229,12 @@ class Service:
             if op == "commit":
                 # What it was ranked after: the text, and the word for the bigram.
                 context, prev = self.engine.context[-LOG_CONTEXT_CHARS:], self.engine.prev
-                self.engine.commit(req["word"])
+                # A word chosen below the first is remembered for its Zhuyin.
+                log = req.get("log") if isinstance(req.get("log"), dict) else {}
+                symbols = log.get("symbols") if isinstance(log.get("symbols"), str) else None
+                rank = log.get("rank")
+                chosen_below = isinstance(rank, int) and rank > 1
+                self.engine.commit(req["word"], symbols=symbols if chosen_below else None)
                 self._last_ctx = None
                 with self._state_lock:
                     self._ctx_gen += 1

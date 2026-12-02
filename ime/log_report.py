@@ -7,9 +7,10 @@ next to the N days before them: how often the first candidate was the word,
 how much of each word was typed (first symbol per character, mixed, or spelled
 out), keys per character, how words were picked, Backspace use, latency, the
 words that ranked worst, and the words given up before commit (Esc, or every
-symbol deleted), each with the word committed next and the abandon rate of
-each way of typing. The report quotes typed words, so keep its output
-private (results/ is not tracked).
+symbol deleted), each with its retry (the next commit within a minute, if
+it starts with the same Zhuyin symbol) and the abandon rate of each way of
+typing, counting only abandons retried so. The report quotes typed words,
+so keep its output private (results/ is not tracked).
 
 With --replay, the commits and abandoned words logged with their context
 (the text they were ranked after) are ranked again by the engine as it is
@@ -27,6 +28,7 @@ Usage: .venv/bin/python ime/log_report.py [--days N] [--now] [--replay] [--log P
 import argparse
 import bisect
 import collections
+import functools
 import json
 import os
 import statistics
@@ -75,13 +77,35 @@ def load(path):
     return entries, abandons
 
 
+@functools.cache
+def character_initials():
+    """Character -> the first Zhuyin symbols of its readings (the lexicon's)."""
+    readings = eg.cs.load_readings(
+        os.path.join(eg.LEXICON, "BPMFMappings.txt"), os.path.join(eg.LEXICON, "BPMFBase.txt")
+    )
+    out = collections.defaultdict(set)
+    for word, rs in readings.items():
+        if len(word) == 1:
+            out[word].update(r[0][0] for r in rs)
+    return out
+
+
+def first_symbols(char):
+    return character_initials().get(char, set())
+
+
 def retries(abandons, commits):
-    """[(abandon, the commit after it within RETRY_MS, or None)]."""
+    """[(abandon, its retry or None)]: the commit after it within RETRY_MS,
+    if that word starts with the Zhuyin the abandoned one started with (else
+    the user moved on to something else, and the abandon says nothing about
+    the ranking)."""
     times = [c["ts"] for c in commits]
     out = []
     for a in abandons:
         i = bisect.bisect_right(times, a["ts"])
         nxt = commits[i] if i < len(commits) and times[i] - a["ts"] <= RETRY_MS else None
+        if nxt is not None and a["symbols"][0] not in first_symbols(nxt["word"][0]):
+            nxt = None
         out.append((a, nxt))
     return out
 
@@ -92,8 +116,13 @@ def abandon_report(pairs, commits):
         print("沒有。\n")
         return
     how = collections.Counter(HOW.get(a.get("how"), "其他") for a, _ in pairs)
-    print(f"共 {len(pairs)} 次（" + "、".join(f"{h} {n}" for h, n in how.most_common()) + "）。\n")
-    given_up = collections.Counter(attempt_style(a["symbols"], c) for a, c in pairs)
+    print(f"共 {len(pairs)} 次（" + "、".join(f"{h} {n}" for h, n in how.most_common()) + "）。")
+    retried = [(a, c) for a, c in pairs if c is not None]
+    print(
+        f"其中 {len(retried)} 次在一分鐘內改送出同一個注音開頭的詞，算進放棄率；"
+        f"其餘 {len(pairs) - len(retried)} 次之後改打別的或沒再打，不算。\n"
+    )
+    given_up = collections.Counter(attempt_style(a["symbols"], c) for a, c in retried)
     done = collections.Counter(style(c) for c in commits)
     print("| 打法 | 送出 | 放棄 | 放棄率 |")
     print("| --- | --- | --- | --- |")
