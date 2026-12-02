@@ -19,6 +19,7 @@ private let tones: Set<String> = ["ˇ", "ˋ", "ˊ", "˙", "ˉ"]
 private let shiftDigits = Array("!@#$%^&*(").map(String.init)
 private let punctuation: [String: String] = [
     "<": "，", ">": "。", "?": "？", ":": "：", "\"": "、", "!": "！",
+    "[": "「", "]": "」", "{": "『", "}": "』",
 ]
 private let pageSize = 9
 

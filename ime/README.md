@@ -63,6 +63,7 @@ LM has loaded (about a second more); `server.log` records each step's time.
 | Esc                      | cancel                             | passes through                                                                                              |
 | Backspace                | delete a symbol                    | passes through                                                                                              |
 | `<` `>` `?` `:` `"` `!`  | commit, then ，。？：、！          | ，。？：、！                                                                                                |
+| `[` `]` `{` `}`          | commit, then 「」『』              | 「」『』                                                                                                    |
 | Shift+letter             | commit, then start an English word | start an English word (Rust, DMA, Qwen3); letters and digits stay English until space, punctuation or Enter |
 | Caps Lock on             | English: keys pass through         |                                                                                                             |
 
