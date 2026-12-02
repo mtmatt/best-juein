@@ -8,7 +8,8 @@ Two parts:
   that folder. Personal counts: `data/personal/model.json`; each commit is
   logged to `data/personal/ime_log.jsonl` (keys, rank, latency, the word), and
   so is each word given up before commit (Esc, or every symbol deleted: the
-  Zhuyin typed and the first page it showed), which is never learned.
+  Zhuyin typed and the first page it showed), which is never learned. Both
+  record the last 50 characters of the text they were ranked after.
 - `macos/` — the input method itself (Swift, InputMethodKit). It starts the
   daemon when it cannot connect, so there is nothing else to launch.
 
@@ -107,7 +108,7 @@ enable sync on one with its counts and start the other from an empty
 ## Typing report
 
 ```bash
-.venv/bin/python ime/log_report.py [--days N] [--now]
+.venv/bin/python ime/log_report.py [--days N] [--now] [--replay]
 ```
 
 summarises `data/personal/ime_log.jsonl` for the last N whole days (yesterday
@@ -116,8 +117,22 @@ before: first-candidate hits, how much of each word was typed (first symbol
 per character, mixed, spelled out), keys per character, how words were
 picked, Backspace use, latency, the worst-ranked words, and the words given up
 before commit, each with the word committed next and each way of typing's
-abandon rate. It quotes what you
-typed, so keep its output out of the repository (`results/` is ignored).
+abandon rate. `--replay` ranks the logged words again, after the text they
+were typed after, with the engine as it is now: what a ranking change would
+have done to real typing. It quotes what you typed, so keep its output out of
+the repository (`results/` is ignored).
+
+## Learning from your own writing
+
+```bash
+.venv/bin/python ime/import_text.py [--dry-run] ~/path/to/blog/content
+```
+
+adds Markdown or text files you wrote to the personal counts, as if typed
+(front matter, code, shortcodes, tags and URLs left out). Each paragraph is
+recorded by hash, so running it again after editing a post counts only the
+changed paragraphs, and with sync on, another machine never counts it again.
+It stops the ranking daemon while saving.
 
 ## Uninstall
 

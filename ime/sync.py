@@ -129,6 +129,20 @@ def put_counts(src, dst):
     os.chmod(dst, 0o600)
 
 
+def put_record(src_dir, dst_dir):
+    """Carry this machine's import record (ime/import_text.py) along with its
+    counts: the union of both lists of paragraphs, so none is imported twice."""
+    name = f"imported-{eg.machine_id()}.json"
+    src, dst = os.path.join(src_dir, name), os.path.join(dst_dir, name)
+    if not os.path.exists(src) or os.path.abspath(src) == os.path.abspath(dst):
+        return
+    hashes = read_json(src) + (read_json(dst) if os.path.exists(dst) else [])
+    tmp = dst + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(list(dict.fromkeys(hashes)), f)
+    os.replace(tmp, dst)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("command", choices=["enable", "disable", "status"])
@@ -160,15 +174,19 @@ def main():
         print("sync is already off")
         return
     lock = hold_daemon_lock()  # held until we exit: no daemon can save meanwhile
-    if not eg.fetch_from_icloud(now.path):
-        sys.exit(f"{now.path} is in iCloud only; download it first. Nothing changed")
+    record = f"imported-{eg.machine_id()}.json"  # ime/import_text.py's, carried by put_record
+    for path in (now.path, os.path.join(os.path.dirname(now.path), record)):
+        if not eg.fetch_from_icloud(path):
+            sys.exit(f"{path} is in iCloud only; download it first. Nothing changed")
     if args.command == "enable":
         target_dir = os.path.abspath(os.path.expanduser(args.dir))
         os.makedirs(target_dir, mode=0o700, exist_ok=True)
         target = os.path.join(target_dir, f"model-{eg.machine_id()}.json")
-        if not eg.fetch_from_icloud(target):
-            sys.exit(f"{target} is in iCloud only; download it first. Nothing changed")
+        for path in (target, os.path.join(target_dir, record)):
+            if not eg.fetch_from_icloud(path):
+                sys.exit(f"{path} is in iCloud only; download it first. Nothing changed")
         put_counts(now.path, target)
+        put_record(os.path.dirname(now.path), target_dir)
         write_config(target_dir)
         print(f"sync on: {target_dir}")
     else:
@@ -177,6 +195,7 @@ def main():
             os.replace(eg.PERSONAL, backup)
             print(f"moved the old local counts to {backup}")
         put_counts(now.path, eg.PERSONAL)
+        put_record(now.shared_dir, os.path.dirname(eg.PERSONAL))
         write_config(None)
         print("sync off: counts are local again (the shared folder is left as it is)")
     lock.close()

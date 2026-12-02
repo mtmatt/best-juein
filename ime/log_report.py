@@ -11,7 +11,17 @@ symbol deleted), each with the word committed next and the abandon rate of
 each way of typing. The report quotes typed words, so keep its output
 private (results/ is not tracked).
 
-Usage: .venv/bin/python ime/log_report.py [--days N] [--now] [--log PATH] [--worst K]
+With --replay, the commits and abandoned words logged with their context
+(the text they were ranked after) are ranked again by the engine as it is
+now, to show what a change to the ranking would have done to real typing.
+It loads the LM (a few seconds) and takes about a tenth of a second a word.
+The personal counts it uses already include the words being replayed, which
+flatters the result a little, and the logged rank came from a ranking with
+its own per-key caches and budgets: to judge a change, compare two replays,
+before and after it, over the same days (consecutive contexts overlap, so a
+word's replay also depends on which ones came before it).
+
+Usage: .venv/bin/python ime/log_report.py [--days N] [--now] [--replay] [--log PATH] [--worst K]
 """
 
 import argparse
@@ -211,12 +221,74 @@ def table(now, before):
     return "\n".join(rows)
 
 
+def replay_report(commits, pairs, shown):
+    """Ranks logged words again (see the module docstring); prints a section."""
+    commits = [
+        c for c in commits
+        if isinstance(c.get("context"), str) and c.get("symbols") and isinstance(c.get("rank"), int)
+    ]
+    pairs = [(a, c) for a, c in pairs if c and isinstance(a.get("context"), str)]
+    print("## 重播：用目前的排序重跑\n")
+    if not commits and not pairs:
+        print("沒有記下前文的紀錄可以重播。\n")
+        return
+    engine = eg.Engine(eg.load_personal(messages=None), use_lm=True)
+
+    def rank_now(entry, word):
+        engine.set_context(entry["context"])
+        engine.prev = entry.get("prev")  # after set_context, which may clear it
+        ranked, _ = engine.rank(list(entry["symbols"]))
+        return ranked.index(word) + 1 if word in ranked else None
+
+    then, now_ = [], []
+    changed = []
+    for c in commits:
+        r = rank_now(c, c["word"])
+        then.append(c["rank"])
+        now_.append(r)
+        if r != c["rank"]:
+            changed.append((c, r))
+    n = len(commits)
+    if n:
+        print(f"{n} 次送出（記錄時 → 現在）：\n")
+        print("| 指標 | 記錄時 | 現在 |")
+        print("| --- | --- | --- |")
+        for label, test in (
+            ("首選命中", lambda r: r == 1),
+            ("第一頁", lambda r: r is not None and r <= PAGE),
+            ("不在候選", lambda r: r is None),
+        ):
+            print(f"| {label} | {pct(sum(map(test, then)), n)} | {pct(sum(map(test, now_)), n)} |")
+        print()
+        worse = [(c, r) for c, r in changed if r is None or r > c["rank"]]
+        better = [(c, r) for c, r in changed if r is not None and r < c["rank"]]
+        for title, rows in (("變差", worse), ("變好", better)):
+            print(f"{title} {len(rows)} 次" + ("：\n" if rows else "。\n"))
+            if rows:
+                print("| 詞 | 注音 | 記錄時 | 現在 |")
+                print("| --- | --- | --- | --- |")
+                for c, r in rows[:shown]:
+                    print(f"| {c['word']} | {c['symbols']} | {c['rank']} | {r or '不在'} |")
+                print()
+    if pairs:
+        then_hits = sum(c["word"] in (a.get("shown") or []) for a, c in pairs)
+        now_hits = 0
+        for a, c in pairs:
+            r = rank_now(a, c["word"])
+            now_hits += r is not None and r <= PAGE
+        print(
+            f"放棄後一分鐘內改送出的 {len(pairs)} 個詞，用當初放棄的注音重排："
+            f"在第一頁的，當時 {then_hits} 個，現在 {now_hits} 個。\n"
+        )
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--days", type=int, default=1, help="window length in days (default 1)")
     ap.add_argument("--now", action="store_true", help="end the window now, not at midnight")
     ap.add_argument("--log", default=LOG)
     ap.add_argument("--worst", type=int, default=15, help="worst-ranked commits to list")
+    ap.add_argument("--replay", action="store_true", help="rank the logged words again with the engine as it is now")
     args = ap.parse_args()
     if args.days <= 0:
         ap.error("--days must be positive")
@@ -257,6 +329,8 @@ def main():
     print()
 
     abandon_report(retries(gave_up, entries), now)
+    if args.replay:
+        replay_report(now, retries(gave_up, entries), args.worst)
 
     misses = [e for e in now if (e.get("rank") or 0) > 1]
     worst = sorted(misses, key=lambda e: -e["rank"])[: args.worst]

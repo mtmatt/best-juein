@@ -8,14 +8,16 @@ One JSON object per line in each direction:
   {"op": "rank", "symbols": "ㄨㄇ", "context": "text before cursor" | null}
       -> {"ok": true, "candidates": [...], "total": N, "ms": 12.3}
   {"op": "commit", "word": "我們", "context": ... | null, "log": {...}}
-      -> {"ok": true}            learns the word; appends "log" to ime_log.jsonl
+      -> {"ok": true}            learns the word; appends "log" to ime_log.jsonl,
+                                 with the last LOG_CONTEXT_CHARS of the text it
+                                 was ranked after and the previous word
   {"op": "commit_text", "text": "，"}  -> {"ok": true}   context only
   {"op": "commit_english", "word": "Rust", "context": ...} -> {"ok": true}
       an English word typed outside the candidates; learned as a term
       once seen twice (also from English found in "context")
   {"op": "abandon", "log": {...}} -> {"ok": true}
       a word given up before commit: appends "log" to ime_log.jsonl
-      with "event": "abandon"; nothing is learned
+      with "event": "abandon" and the context; nothing is learned
   {"op": "ping"} -> {"ok": true}
   {"op": "save"} -> {"ok": true}
 
@@ -48,6 +50,10 @@ LOG = os.path.join(eg.HERE, "data", "personal", "ime_log.jsonl")
 # the 130th) must be reachable once its Zhuyin is typed in full.
 MAX_CANDIDATES = 400
 SAVE_EVERY = 20
+# Characters before the cursor logged with each commit and abandoned word, so
+# the typing report can rank them again as they were typed (ime/log_report.py
+# --replay). Enough for the LM's view of the sentence, not whole messages.
+LOG_CONTEXT_CHARS = 50
 
 
 class Service:
@@ -187,7 +193,13 @@ class Service:
             return {"ok": True}
         if op == "abandon":
             if isinstance(req.get("log"), dict):
-                self.write_log({"ts": int(time.time() * 1000), "event": "abandon", **req["log"]})
+                with self.lock:
+                    context = self.engine.context[-LOG_CONTEXT_CHARS:]
+                    prev = self.engine.prev
+                self.write_log({
+                    "ts": int(time.time() * 1000), "event": "abandon", **req["log"],
+                    "context": context, "prev": prev,
+                })
             return {"ok": True}
         with self.lock:
             if op == "ping":
@@ -211,13 +223,18 @@ class Service:
                     "ms": round(timing["total"], 1),
                 }
             if op == "commit":
+                # What it was ranked after: the text, and the word for the bigram.
+                context, prev = self.engine.context[-LOG_CONTEXT_CHARS:], self.engine.prev
                 self.engine.commit(req["word"])
                 self._last_ctx = None
                 with self._state_lock:
                     self._ctx_gen += 1
                 self.unsaved += 1
                 if isinstance(req.get("log"), dict):
-                    self.write_log({"ts": int(time.time() * 1000), "word": req["word"], **req["log"]})
+                    self.write_log({
+                        "ts": int(time.time() * 1000), "word": req["word"], **req["log"],
+                        "context": context, "prev": prev,
+                    })
                 if self.unsaved >= SAVE_EVERY:
                     snapshot = self.engine.personal.snapshot_for_save()
                     self.unsaved = 0
