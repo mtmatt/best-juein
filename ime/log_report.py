@@ -5,14 +5,17 @@ Prints a Markdown report on the commits of the last N whole days (ending at
 local midnight, so a daily run reports yesterday; --now ends at this moment),
 next to the N days before them: how often the first candidate was the word,
 how much of each word was typed (first symbol per character, mixed, or spelled
-out), keys per character, how words were picked, Backspace use, latency, and
-the words that ranked worst. The report quotes typed words, so keep its output
+out), keys per character, how words were picked, Backspace use, latency, the
+words that ranked worst, and the words given up before commit (Esc, or every
+symbol deleted), each with the word committed next and the abandon rate of
+each way of typing. The report quotes typed words, so keep its output
 private (results/ is not tracked).
 
 Usage: .venv/bin/python ime/log_report.py [--days N] [--now] [--log PATH] [--worst K]
 """
 
 import argparse
+import bisect
 import collections
 import json
 import os
@@ -29,25 +32,77 @@ PAGE = 4  # candidates per page (pageSize in ime/macos/InputController.swift)
 PICK_KEYS = set("!@#$%^&*(")
 MOVE_KEYS = {"⇥", "⇤", "↓", "↑"}
 PAGE_KEYS = {"→", "←"}
+RETRY_MS = 60_000  # an abandoned word's retry: the next commit within a minute
+HOW = {"esc": "Esc", "backspace": "退格刪光", "clear": "Shift+⌫"}
+SHOWN_ABANDONS = 20  # latest abandoned words listed
 
 
 def load(path):
-    entries = []
+    """Commits (entries with a word) and abandoned words, each oldest first."""
+    entries, abandons = [], []
     with open(path, encoding="utf-8") as f:
         for line in f:
             try:
                 entry = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if (
-                isinstance(entry, dict)
-                and isinstance(entry.get("ts"), (int, float))
-                and isinstance(entry.get("word"), str)
+            if not isinstance(entry, dict) or not isinstance(entry.get("ts"), (int, float)):
+                continue
+            if entry.get("event") == "abandon":
+                if isinstance(entry.get("symbols"), str) and entry["symbols"]:
+                    shown = entry.get("shown")
+                    if not (isinstance(shown, list) and all(isinstance(w, str) for w in shown)):
+                        entry["shown"] = []
+                    abandons.append(entry)
+            elif (
+                isinstance(entry.get("word"), str)
                 and entry["word"]
                 and isinstance(entry.get("rank") or 0, int)
             ):
                 entries.append(entry)
-    return entries
+    entries.sort(key=lambda e: e["ts"])
+    abandons.sort(key=lambda e: e["ts"])
+    return entries, abandons
+
+
+def retries(abandons, commits):
+    """[(abandon, the commit after it within RETRY_MS, or None)]."""
+    times = [c["ts"] for c in commits]
+    out = []
+    for a in abandons:
+        i = bisect.bisect_right(times, a["ts"])
+        nxt = commits[i] if i < len(commits) and times[i] - a["ts"] <= RETRY_MS else None
+        out.append((a, nxt))
+    return out
+
+
+def abandon_report(pairs, commits):
+    print("## 放棄的輸入\n")
+    if not pairs:
+        print("沒有。\n")
+        return
+    how = collections.Counter(HOW.get(a.get("how"), "其他") for a, _ in pairs)
+    print(f"共 {len(pairs)} 次（" + "、".join(f"{h} {n}" for h, n in how.most_common()) + "）。\n")
+    given_up = collections.Counter(attempt_style(a["symbols"], c) for a, c in pairs)
+    done = collections.Counter(style(c) for c in commits)
+    print("| 打法 | 送出 | 放棄 | 放棄率 |")
+    print("| --- | --- | --- | --- |")
+    for name in ("首碼", "混打", "全打"):
+        n = given_up[name]
+        print(f"| {name} | {done[name]} | {n} | {pct(n, done[name] + n)} |")
+    if given_up[None]:
+        print(f"| 無法判斷（英文等） | – | {given_up[None]} | – |")
+    print()
+    print(f"最近 {min(len(pairs), SHOWN_ABANDONS)} 次：\n")
+    print("| 放棄的注音 | 當時第一頁 | 一分鐘內送出 | 打法 | 方式 |")
+    print("| --- | --- | --- | --- | --- |")
+    for a, c in pairs[-SHOWN_ABANDONS:]:
+        shown = "、".join(a["shown"]) or "–"
+        print(
+            f"| {a['symbols']} | {shown} | {c['word'] if c else '–'} "
+            f"| {attempt_style(a['symbols'], c) or '–'} | {HOW.get(a.get('how'), '其他')} |"
+        )
+    print()
 
 
 def style(entry):
@@ -56,13 +111,29 @@ def style(entry):
     not split into one group per character."""
     if entry["word"].isascii():
         return None
-    symbols = entry.get("symbols") or ""
     n = len(entry["word"])
-    for groups, _ in eg.segmentations(list(symbols), limit=4096):
+    for groups, _ in eg.segmentations(list(entry.get("symbols") or ""), limit=4096):
         if len(groups) == n:
-            break
-    else:
+            return groups_style(groups)
+    return None
+
+
+def attempt_style(symbols, retry):
+    """The way an abandoned word was typed. It may stop short of the word
+    retyped after it, so the lowest-cost split with at most the retry's
+    characters decides, the one with more characters among equals (a split
+    costs more where a symbol could have joined a spelled-out syllable)."""
+    if retry is not None and retry["word"].isascii():
         return None
+    limit = len(retry["word"]) if retry is not None else len(symbols)
+    splits = [s for s in eg.segmentations(list(symbols), limit=4096) if len(s[0]) <= limit]
+    if not splits:
+        return None
+    groups, _ = min(splits, key=lambda s: (s[1], -len(s[0])))
+    return groups_style(groups)
+
+
+def groups_style(groups):
     if all(len(g) == 1 for g in groups):
         return "首碼"
     if all(eg.category(g[-1]) == 3 for g in groups):
@@ -152,7 +223,7 @@ def main():
     if args.worst < 0:
         ap.error("--worst must not be negative")
 
-    entries = load(args.log)
+    entries, abandons = load(args.log)
     if args.now:
         end = time.time() * 1000
         start = end - args.days * 86400 * 1000
@@ -166,6 +237,7 @@ def main():
         end, start, earlier = midnight(0), midnight(args.days), midnight(2 * args.days)
     now = [e for e in entries if start <= e["ts"] < end]
     before = [e for e in entries if earlier <= e["ts"] < start]
+    gave_up = [a for a in abandons if start <= a["ts"] < end]
 
     def day(ms):
         return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000))
@@ -173,7 +245,8 @@ def main():
     print(f"# 打字紀錄報告（{day(start)} → {day(end)}）\n")
     print(f"紀錄共 {len(entries)} 筆；這段期間 {len(now)} 筆，前一段 {len(before)} 筆。\n")
     if not now:
-        print("這段期間沒有送出紀錄。")
+        print("這段期間沒有送出紀錄。\n")
+        abandon_report(retries(gave_up, entries), now)
         return
     (rows_now, picks), (rows_before, _) = summary(now), summary(before)
     print(table(rows_now, rows_before) + "\n")
@@ -182,6 +255,8 @@ def main():
     for how, count in picks.most_common():
         print(f"- {how}：{count}（{pct(count, len(now))}）")
     print()
+
+    abandon_report(retries(gave_up, entries), now)
 
     misses = [e for e in now if (e.get("rank") or 0) > 1]
     worst = sorted(misses, key=lambda e: -e["rank"])[: args.worst]

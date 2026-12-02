@@ -35,7 +35,8 @@ private enum Key {
 /// (first symbol per character, or more), Enter commits the highlighted
 /// candidate, Shift+1..4 commits the Nth of the page, Tab/↓ and Shift-Tab/↑
 /// move the highlight, →/← turn the page, Esc cancels, Backspace deletes a
-/// symbol.
+/// symbol, Shift+Backspace deletes them all. A word given up (Esc, or every
+/// symbol deleted) is logged as abandoned, never learned.
 ///
 /// English: Shift+letter starts an English word (Rust, DMA, Qwen3) that
 /// letters and digits extend until a space, punctuation or Enter; it is
@@ -57,6 +58,8 @@ final class BestJueinInputController: IMKInputController {
     private var status = ""
     private var serial = 0
     private var english: String?  // an English word started with Shift, shown as marked text
+    private var peak = ""  // the longest Zhuyin typed for this word
+    private var peakShown: [String] = []  // the first page ranked for `peak`
 
     private var typed: String { symbols.joined() }
 
@@ -108,7 +111,7 @@ final class BestJueinInputController: IMKInputController {
         if let word = english {
             switch event.keyCode {
             case Key.delete:
-                let shorter = String(word.dropLast())
+                let shorter = flags.contains(.shift) ? "" : String(word.dropLast())
                 if shorter.isEmpty { cancel(client) } else { markEnglish(shorter, client: client) }
                 return true
             case Key.returnKey, Key.enter, Key.escape:
@@ -145,13 +148,18 @@ final class BestJueinInputController: IMKInputController {
                 keys.append("⏎")
                 commit(.highlighted, client: client, strict: true)
                 return true
+            case Key.delete where flags.contains(.shift):
+                keys.append("⇧⌫")
+                abandon("clear", client: client)
+                return true
             case Key.delete:
                 symbols.removeLast()
                 keys.append("⌫")
-                if composing { refresh(client) } else { cancel(client) }
+                if composing { refresh(client) } else { abandon("backspace", client: client) }
                 return true
             case Key.escape:
-                cancel(client)
+                keys.append("⎋")
+                abandon("esc", client: client)
                 return true
             case Key.tab:
                 keys.append(flags.contains(.shift) ? "⇤" : "⇥")
@@ -205,6 +213,10 @@ final class BestJueinInputController: IMKInputController {
             }
             symbols.append(symbol)
             keys.append(chars)
+            if typed.count > peak.count {
+                peak = typed
+                peakShown = []
+            }
             refresh(client)
             return true
         }
@@ -277,6 +289,7 @@ final class BestJueinInputController: IMKInputController {
         rankedFor = text
         hasRanking = reply != nil
         selected = 0
+        if text == peak { peakShown = Array(candidates.prefix(pageSize)) }
         status = reply == nil ? "排序服務啟動中…（Enter 送出注音）" : (candidates.isEmpty ? "沒有符合的詞" : "")
     }
 
@@ -334,6 +347,16 @@ final class BestJueinInputController: IMKInputController {
         clear()
     }
 
+    /// Gives up the word: logs what was typed at most and what it showed
+    /// first, so the typing report can count words that never got committed.
+    private func abandon(_ how: String, client: IMKTextInput) {
+        let log: [String: Any] = [
+            "mode": "ime", "how": how, "keys": keys, "symbols": peak, "shown": peakShown,
+        ]
+        EngineClient.shared.send(["op": "abandon", "log": log])
+        cancel(client)
+    }
+
     private func cancel(_ client: IMKTextInput) {
         client.setMarkedText(
             "", selectionRange: NSRange(location: 0, length: 0),
@@ -349,6 +372,8 @@ final class BestJueinInputController: IMKInputController {
         english = nil
         symbols = []
         keys = []
+        peak = ""
+        peakShown = []
         candidates = []
         rankedFor = ""
         hasRanking = false

@@ -6,7 +6,9 @@ Two parts:
   behind a Unix socket at `~/Library/Application Support/BestJuein/engine.sock`
   (folder mode 0700, so only this user can connect). Logs to `server.log` in
   that folder. Personal counts: `data/personal/model.json`; each commit is
-  logged to `data/personal/ime_log.jsonl` (keys, rank, latency, the word).
+  logged to `data/personal/ime_log.jsonl` (keys, rank, latency, the word), and
+  so is each word given up before commit (Esc, or every symbol deleted: the
+  Zhuyin typed and the first page it showed), which is never learned.
 - `macos/` — the input method itself (Swift, InputMethodKit). It starts the
   daemon when it cannot connect, so there is nothing else to launch.
 
@@ -62,6 +64,7 @@ LM has loaded (about a second more); `server.log` records each step's time.
 | → / ←, PageDown / PageUp | turn the page                            | passes through                                                                                              |
 | Esc                      | cancel                                   | passes through                                                                                              |
 | Backspace                | delete a symbol                          | passes through                                                                                              |
+| Shift+Backspace          | delete every symbol                      | passes through                                                                                              |
 | `<` `>` `?` `:` `"` `!`  | commit, then ，。？：、 (`!` is Shift+1) | ，。？：、！                                                                                                |
 | `[` `]` `{` `}`          | commit, then 「」『』                    | 「」『』                                                                                                    |
 | `\`                      | commit, then 、                          | 、                                                                                                          |
@@ -111,7 +114,9 @@ summarises `data/personal/ime_log.jsonl` for the last N whole days (yesterday
 by default; `--now` ends the window at this moment) next to the N days
 before: first-candidate hits, how much of each word was typed (first symbol
 per character, mixed, spelled out), keys per character, how words were
-picked, Backspace use, latency, and the worst-ranked words. It quotes what you
+picked, Backspace use, latency, the worst-ranked words, and the words given up
+before commit, each with the word committed next and each way of typing's
+abandon rate. It quotes what you
 typed, so keep its output out of the repository (`results/` is ignored).
 
 ## Uninstall

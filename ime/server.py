@@ -13,6 +13,9 @@ One JSON object per line in each direction:
   {"op": "commit_english", "word": "Rust", "context": ...} -> {"ok": true}
       an English word typed outside the candidates; learned as a term
       once seen twice (also from English found in "context")
+  {"op": "abandon", "log": {...}} -> {"ok": true}
+      a word given up before commit: appends "log" to ime_log.jsonl
+      with "event": "abandon"; nothing is learned
   {"op": "ping"} -> {"ok": true}
   {"op": "save"} -> {"ok": true}
 
@@ -55,6 +58,7 @@ class Service:
         self.lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._save_lock = threading.Lock()
+        self._log_lock = threading.Lock()  # one writer of ime_log.jsonl at a time
         self.unsaved = 0
         self._last_ctx = None
         self._ctx_gen = 0
@@ -164,10 +168,26 @@ class Service:
             self._precompute_task = (self._ctx_gen, symbols)
         self._precompute_event.set()
 
+    def write_log(self, entry):
+        """Appends one JSON line to ime_log.jsonl: nothing without a log,
+        and an I/O error is only reported (logging must not stop learning)."""
+        if not self.log_path:
+            return
+        with self._log_lock:
+            try:
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            except OSError as exc:
+                print(f"log write failed: {exc}", flush=True)
+
     def handle(self, req):
         op = req.get("op")
         if op == "save":
             self.flush_save()
+            return {"ok": True}
+        if op == "abandon":
+            if isinstance(req.get("log"), dict):
+                self.write_log({"ts": int(time.time() * 1000), "event": "abandon", **req["log"]})
             return {"ok": True}
         with self.lock:
             if op == "ping":
@@ -196,13 +216,8 @@ class Service:
                 with self._state_lock:
                     self._ctx_gen += 1
                 self.unsaved += 1
-                if self.log_path and isinstance(req.get("log"), dict):
-                    entry = {"ts": int(time.time() * 1000), "word": req["word"], **req["log"]}
-                    try:
-                        with open(self.log_path, "a", encoding="utf-8") as f:
-                            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-                    except OSError as exc:  # logging must not stop learning
-                        print(f"log write failed: {exc}", flush=True)
+                if isinstance(req.get("log"), dict):
+                    self.write_log({"ts": int(time.time() * 1000), "word": req["word"], **req["log"]})
                 if self.unsaved >= SAVE_EVERY:
                     snapshot = self.engine.personal.snapshot_for_save()
                     self.unsaved = 0
