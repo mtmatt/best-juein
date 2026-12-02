@@ -195,7 +195,12 @@ def main():
         print(f"{total} words in all")
     finally:
         lock.close()
-        subprocess.run(["launchctl", "kickstart", f"gui/{os.getuid()}/{AGENT}"], capture_output=True)
+        # -k: the daemon we stopped frees the lock once it has saved, but its
+        # process may still be exiting. A plain kickstart of a job launchd sees
+        # running does nothing, and that clean exit is then not restarted.
+        # Killing that instance loses nothing.
+        job = f"gui/{os.getuid()}/{AGENT}"
+        subprocess.run(["launchctl", "kickstart", "-k", job], capture_output=True)
 
 
 if __name__ == "__main__":
