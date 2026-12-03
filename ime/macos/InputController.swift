@@ -41,7 +41,8 @@ private enum Key {
 /// symbol deleted) is logged as abandoned, never learned.
 ///
 /// English: Shift+letter starts an English word (Rust, DMA, Qwen3) that
-/// letters and digits extend until a space, punctuation or Enter; it is
+/// letters and digits extend until a space, punctuation or Enter (Tab cycles
+/// it through as typed, lowercase and uppercase); it is
 /// reported to the daemon, which learns it as a candidate term. Under Caps
 /// Lock keys pass straight through (terms typed so are learned from context).
 @objc(BestJueinInputController)
@@ -63,7 +64,8 @@ final class BestJueinInputController: IMKInputController {
     private var lastMs: Double = 0
     private var status = ""
     private var serial = 0
-    private var english: String?  // an English word started with Shift, shown as marked text
+    private var english: String?  // an English word started with Shift, as typed
+    private var englishCase = 0  // which of englishForms is shown and committed (Tab cycles)
     private var peak = ""  // the longest Zhuyin typed for this word
     private var peakShown: [String] = []  // the first page ranked for `peak`
 
@@ -124,6 +126,11 @@ final class BestJueinInputController: IMKInputController {
             case Key.returnKey, Key.enter, Key.escape:
                 finishEnglish(client)
                 return true
+            case Key.tab:  // as typed → lowercase → uppercase (Shift-Tab: back)
+                let count = englishForms(word).count
+                englishCase = (englishCase + (flags.contains(.shift) ? count - 1 : 1)) % count
+                markEnglish(word, client: client)
+                return true
             default:
                 break
             }
@@ -146,6 +153,7 @@ final class BestJueinInputController: IMKInputController {
             } else {
                 readContext(client)
             }
+            englishCase = 0
             markEnglish(chars, client: client)
             return true
         }
@@ -255,19 +263,38 @@ final class BestJueinInputController: IMKInputController {
         chars.count == 1 && chars.first!.isASCII && (chars.first!.isLetter || chars.first!.isNumber)
     }
 
+    /// The forms Tab cycles an English word through: as typed, lowercase,
+    /// uppercase (those that differ).
+    private func englishForms(_ word: String) -> [String] {
+        var forms: [String] = []
+        for form in [word, word.lowercased(), word.uppercased()] where !forms.contains(form) {
+            forms.append(form)
+        }
+        return forms
+    }
+
+    /// The English word as shown and committed: the chosen form of what was typed.
+    private func englishShown(_ word: String) -> String {
+        let forms = englishForms(word)
+        return forms[englishCase % forms.count]
+    }
+
     private func markEnglish(_ word: String, client: IMKTextInput) {
         english = word
+        let shown = englishShown(word)
         Self.panel.hide()
         client.setMarkedText(
             NSAttributedString(
-                string: word, attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue]),
-            selectionRange: NSRange(location: word.utf16.count, length: 0),
+                string: shown, attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue]),
+            selectionRange: NSRange(location: shown.utf16.count, length: 0),
             replacementRange: NSRange(location: NSNotFound, length: 0))
     }
 
     private func finishEnglish(_ client: IMKTextInput) {
-        guard let word = english else { return }
+        guard let typed = english else { return }
+        let word = englishShown(typed)
         english = nil
+        englishCase = 0
         insert(word, client: client)
         EngineClient.shared.send(["op": "commit_english", "word": word].merging(contextFields()) { a, _ in a })
     }
@@ -389,6 +416,7 @@ final class BestJueinInputController: IMKInputController {
 
     private func clear() {
         english = nil
+        englishCase = 0
         symbols = []
         keys = []
         peak = ""
