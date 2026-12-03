@@ -46,7 +46,9 @@ final class CandidatePanel {
         let text = NSMutableAttributedString()
         let dim: [NSAttributedString.Key: Any] = [
             .foregroundColor: NSColor.secondaryLabelColor,
-            .font: NSFont.systemFont(ofSize: 13),
+            // Same-width digits: ⇧1..⇧4 line up, and the page number (2/12, 9/12)
+            // keeps its width as you turn pages.
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular),
         ]
         for (i, word) in page.enumerated() {
             if i > 0 { text.append(NSAttributedString(string: "\n")) }
