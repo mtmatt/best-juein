@@ -241,6 +241,13 @@ def occurrence_key(text):
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
+def looks_like_term(word):
+    """A word that reads as a name inside English text: a capital or digit
+    past its first letter (PyTorch, MLX, Qwen3), not just a sentence's
+    capital (Use)."""
+    return any(c.isupper() or c.isdigit() for c in word[1:])
+
+
 def overlap(old, new):
     """Length of the longest end of `old` that `new` starts with."""
     for n in range(min(len(old), len(new)), 0, -1):
@@ -255,7 +262,7 @@ class HistoryEntry(
     )
 ):
     """One piece of the context: its text, the previous word before it, the
-    (word, prev) pairs it taught, whether it counted an English term, the
+    (word, prev) pairs it taught, the English terms it counted (a tuple), the
     (symbols, word) pick it recorded, if any, and when it was committed
     (time.monotonic(); None for text the input method did not commit)."""
 
@@ -1357,7 +1364,7 @@ class Engine:
         only for a word that was not ranked first: the picks stay few)."""
         learned = []
         pieces = self._pieces_of(word)
-        english = bool(ENGLISH_WORD.fullmatch(word)) and self.observe_english(word)
+        english = (word,) if ENGLISH_WORD.fullmatch(word) and self.observe_english(word) else ()
         for piece in pieces:
             self.personal.learn(piece, self.prev)
             learned.append((piece, self.prev))
@@ -1376,16 +1383,22 @@ class Engine:
         self._invalidate_matches(pieces + (word,))
         self._append_context(word)
 
-    def commit_english(self, word):
-        """Commit an English word typed outside the candidates (Shift+letter)."""
-        english = self.observe_english(word)
-        self.history.append(HistoryEntry(word, self.prev, [], english, None, time.monotonic()))
+    def commit_english(self, text):
+        """Commit English typed outside the candidates (Shift+letter): a word,
+        counted as a term, or with the front end's "English until Enter" a
+        phrase, of which only the words that look like names count (see
+        looks_like_term): the rest is ordinary English, not the user's terms."""
+        words = [m.group() for m in ENGLISH_WORD.finditer(text)]
+        if len(words) > 1:
+            words = [w for w in words if looks_like_term(w)]
+        english = tuple(w for w in words if self.observe_english(w))
+        self.history.append(HistoryEntry(text, self.prev, [], english, None, time.monotonic()))
         self.prev = None
-        self._append_context(word)
+        self._append_context(text)
 
     def commit_text(self, text):
         """Commit raw text (punctuation): context only, not learned."""
-        self.history.append(HistoryEntry(text, self.prev, [], False))
+        self.history.append(HistoryEntry(text, self.prev, [], ()))
         self.prev = None
         self._append_context(text)
 
@@ -1423,7 +1436,7 @@ class Engine:
         shared = overlap(self.context, text)
         if text and shared >= min(len(text), CONTEXT_OVERLAP_MIN):
             self.prev = None  # something now sits between the last word and the next
-            self.history.append(HistoryEntry(text[shared:], None, [], False))
+            self.history.append(HistoryEntry(text[shared:], None, [], ()))
             self._extend_context(text[shared:])
             return taken_back
         self.context = text
@@ -1474,13 +1487,13 @@ class Engine:
                 self._remove_phrase(piece)
         if entry.pick:
             self.personal.learn_pick(*entry.pick, sign=-1)
-        if entry.english:
-            self.personal.learn_english(entry.text, sign=-1)
-            typed = self._typed_unseen.get(entry.text)
+        for term in entry.english:
+            self.personal.learn_english(term, sign=-1)
+            typed = self._typed_unseen.get(term)
             if typed:
                 typed.pop()
                 if not typed:
-                    del self._typed_unseen[entry.text]
+                    del self._typed_unseen[term]
 
     def undo(self):
         """Take back the last commit, and what it taught."""

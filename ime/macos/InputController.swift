@@ -26,11 +26,24 @@ private let maxSymbols = 40  // past this, ranking a word takes most of a second
 private let contextChars = 200  // text before the cursor sent; CLIENT_CONTEXT_CHARS in engine.py
 private let shiftDigits = Array("!@#$%^&*(".prefix(pageSize)).map(String.init)
 
+/// The user's choices, from the input menu (both off by default).
+enum Settings {
+    static let englishUntilEnterKey = "EnglishUntilEnter"
+    static let shiftTogglesKey = "ShiftToggles"
+    /// An English word started with Shift goes on through spaces and
+    /// punctuation until Enter (a phrase), not only letters and digits.
+    static var englishUntilEnter: Bool { UserDefaults.standard.bool(forKey: englishUntilEnterKey) }
+    /// Shift pressed and released alone switches between Zhuyin and English
+    /// (keys straight to the app, as under Caps Lock).
+    static var shiftToggles: Bool { UserDefaults.standard.bool(forKey: shiftTogglesKey) }
+}
+
 private enum Key {
     static let returnKey: UInt16 = 36, enter: UInt16 = 76, tab: UInt16 = 48
     static let delete: UInt16 = 51, forwardDelete: UInt16 = 117, escape: UInt16 = 53
     static let left: UInt16 = 123, right: UInt16 = 124, down: UInt16 = 125, up: UInt16 = 126
     static let pageUp: UInt16 = 116, pageDown: UInt16 = 121
+    static let leftShift: UInt16 = 56, rightShift: UInt16 = 60
 }
 
 /// One per client text view. Keys follow proto.py's AB mode: type Zhuyin
@@ -41,8 +54,9 @@ private enum Key {
 /// symbol deleted) is logged as abandoned, never learned.
 ///
 /// English: Shift+letter starts an English word (Rust, DMA, Qwen3) that
-/// letters and digits extend until a space, punctuation or Enter (Tab cycles
-/// it through as typed, lowercase and uppercase); it is
+/// letters and digits extend until a space, punctuation or Enter (or, with
+/// Settings.englishUntilEnter, everything but Enter extends; Tab cycles it
+/// through as typed, lowercase and uppercase); it is
 /// reported to the daemon, which learns it as a candidate term. Under Caps
 /// Lock keys pass straight through (terms typed so are learned from context).
 @objc(BestJueinInputController)
@@ -78,8 +92,98 @@ final class BestJueinInputController: IMKInputController {
     }
     private var composing: Bool { !symbols.isEmpty }
 
+    /// English mode switched on by Shift alone (Settings.shiftToggles); one
+    /// for all apps, as the input menu's choice is.
+    private static var bypass = false
+    private static var flashSerial = 0  // the 中/英 flash a delayed hide belongs to
+    private var shiftAlone = false  // one Shift is down and nothing else happened since
+    private var shiftDownAt: TimeInterval = 0  // when it went down (event time)
+
     override func recognizedEvents(_ sender: Any!) -> Int {
-        Int(NSEvent.EventTypeMask.keyDown.rawValue)
+        let mask: NSEvent.EventTypeMask = [
+            .keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+        ]
+        return Int(mask.rawValue)
+    }
+
+    override func menu() -> NSMenu! {
+        let menu = NSMenu()
+        for (title, key, action) in [
+            ("英文直到按 Enter 才結束", Settings.englishUntilEnterKey, #selector(toggleEnglishUntilEnter(_:))),
+            ("單按 Shift 切換中英", Settings.shiftTogglesKey, #selector(toggleShiftToggles(_:))),
+        ] {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.state = UserDefaults.standard.bool(forKey: key) ? .on : .off
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    @objc func toggleEnglishUntilEnter(_ sender: Any?) {
+        UserDefaults.standard.set(!Settings.englishUntilEnter, forKey: Settings.englishUntilEnterKey)
+    }
+
+    @objc func toggleShiftToggles(_ sender: Any?) {
+        UserDefaults.standard.set(!Settings.shiftToggles, forKey: Settings.shiftTogglesKey)
+        if !Settings.shiftToggles { Self.bypass = false }
+    }
+
+    /// One Shift pressed and released within a second, with no key, other
+    /// modifier, click or scroll in between, switches Zhuyin/English.
+    private func handleFlags(_ event: NSEvent, client: IMKTextInput) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let isShift = event.keyCode == Key.leftShift || event.keyCode == Key.rightShift
+        // Which Shift keys are down (the device-dependent bits of the flags;
+        // events from remote desktops and remappers may carry none: then
+        // a Shift event with Shift down counts as this one going down).
+        let raw = event.modifierFlags.rawValue
+        let ownBit: UInt = event.keyCode == Key.leftShift ? 0x2 : 0x4
+        let hasBits = raw & 0x6 != 0
+        let shiftsDown = hasBits ? (raw & 0x2 != 0 ? 1 : 0) + (raw & 0x4 != 0 ? 1 : 0) : 1
+        let ownDown = hasBits ? raw & ownBit != 0 : flags.contains(.shift)
+        if isShift && ownDown && flags == .shift && shiftsDown == 1 && !shiftAlone {
+            shiftAlone = true  // one Shift went down, alone
+            shiftDownAt = event.timestamp
+            return
+        }
+        let released = isShift && !flags.contains(.shift)
+        if released && shiftAlone && Settings.shiftToggles
+            && event.timestamp - shiftDownAt < 1 && !mouseOrScroll(since: shiftDownAt, at: event.timestamp) {
+            finishAll(client)
+            Self.bypass.toggle()
+            flashMode(client)
+        }
+        shiftAlone = false  // released, both Shifts, or another modifier
+    }
+
+    /// Whether a click or scroll happened anywhere since `start` (the system's
+    /// own record: clicks outside the client never reach us).
+    private func mouseOrScroll(since start: TimeInterval, at now: TimeInterval) -> Bool {
+        let held = now - start
+        let kinds: [CGEventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+        return kinds.contains {
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) < held
+        }
+    }
+
+    /// Shows 中 or 英 by the caret (or the mouse, if the app gives no caret)
+    /// for a moment.
+    private func flashMode(_ client: IMKTextInput) {
+        var caret = NSRect.zero
+        _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &caret)
+        if caret == .zero { caret = NSRect(origin: NSEvent.mouseLocation, size: .zero) }
+        Self.panel.show(page: [], selected: nil, stale: false, footer: Self.bypass ? "英" : "中", caret: caret)
+        Self.flashSerial += 1
+        let mine = Self.flashSerial
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            if Self.flashSerial == mine { Self.panel.hide() }
+        }
+    }
+
+    /// Takes down a 中/英 flash at once (a word is starting).
+    private func endFlash() {
+        Self.flashSerial += 1
+        Self.panel.hide()
     }
 
     override func activateServer(_ sender: Any!) {
@@ -98,8 +202,13 @@ final class BestJueinInputController: IMKInputController {
     }
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
-        guard let event = event, event.type == .keyDown,
-              let client = sender as? IMKTextInput else { return false }
+        guard let event = event, let client = sender as? IMKTextInput else { return false }
+        if event.type == .flagsChanged {
+            handleFlags(event, client: client)
+            return false
+        }
+        shiftAlone = false  // a key or click while Shift is down: not Shift alone
+        guard event.type == .keyDown else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.characters ?? ""
         var appBehind = false  // we inserted text during this key: the app may not show it yet
@@ -112,7 +221,7 @@ final class BestJueinInputController: IMKInputController {
 
         // Caps Lock: English goes straight to the app. Terms typed this way
         // are learned later, from the text before the cursor.
-        if flags.contains(.capsLock) {
+        if flags.contains(.capsLock) || Self.bypass {
             finishAll(client)
             return passToApp(event)
         }
@@ -134,7 +243,7 @@ final class BestJueinInputController: IMKInputController {
             default:
                 break
             }
-            if isAsciiAlphanumeric(chars) {
+            if isAsciiAlphanumeric(chars) || (Settings.englishUntilEnter && isPrintableAscii(chars)) {
                 markEnglish(word + chars, client: client)
                 return true
             }
@@ -143,7 +252,8 @@ final class BestJueinInputController: IMKInputController {
         }
 
         // Shift+letter starts an English word: it and the letters after it stay
-        // English until a space, punctuation or Enter (Rust, DMA, Qwen3).
+        // English until a space, punctuation or Enter (Rust, DMA, Qwen3), or
+        // only Enter with Settings.englishUntilEnter.
         if flags.contains(.shift), chars.count == 1, chars.first!.isASCII, chars.first!.isLetter {
             if composing {
                 // The engine already holds the word just committed; the app
@@ -224,6 +334,7 @@ final class BestJueinInputController: IMKInputController {
         if !flags.contains(.shift), let symbol = dachen[chars] {
             if !composing {
                 if tones.contains(symbol) { return false }  // a lone space or 3/4/6/7
+                endFlash()
                 if appBehind { forgetContext() } else { readContext(client) }
                 keys = []
             }
@@ -261,6 +372,11 @@ final class BestJueinInputController: IMKInputController {
 
     private func isAsciiAlphanumeric(_ chars: String) -> Bool {
         chars.count == 1 && chars.first!.isASCII && (chars.first!.isLetter || chars.first!.isNumber)
+    }
+
+    /// A printable ASCII character, space included.
+    private func isPrintableAscii(_ chars: String) -> Bool {
+        chars.unicodeScalars.count == 1 && (0x20...0x7E).contains(chars.unicodeScalars.first!.value)
     }
 
     /// The forms Tab cycles an English word through: as typed, lowercase,

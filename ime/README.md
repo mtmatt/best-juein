@@ -80,6 +80,18 @@ LM has loaded (about a second more); `server.log` records each step's time.
 | Tab in an English word   | as typed → lowercase → uppercase (Shift-Tab: back); Enter, space or punctuation commits that form. Tab no longer reaches the app here: Enter first |                                                                                                             |
 | Caps Lock on             | English: keys pass through                                                                                                                         |                                                                                                             |
 
+## Settings
+
+In the input menu (the menu bar's input source icon), both off by default:
+
+- **英文直到按 Enter 才結束** — an English word started with Shift goes on
+  through spaces and punctuation until Enter, so a whole English phrase can
+  be typed (Tab still cycles its case). Of a phrase, only words that look
+  like names (PyTorch, MLX, Qwen3) are learned as terms.
+- **單按 Shift 切換中英** — pressing and releasing Shift alone switches
+  between Zhuyin and English (keys go straight to the app, as under Caps
+  Lock); 中 or 英 shows by the cursor for a moment.
+
 ## English terms
 
 English terms are candidates when the Dachen keys typed spell one (`rust`
