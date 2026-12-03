@@ -20,6 +20,10 @@ One JSON object per line in each direction:
   {"op": "abandon", "log": {...}} -> {"ok": true}
       a word given up before commit: appends "log" to ime_log.jsonl
       with "event": "abandon" and the context; nothing is learned
+  Any op with a "context" that shows the last commits deleted (and "after",
+  the text after the cursor, not starting with them), new input starting
+  within CORRECTION_SECONDS of the commit, takes them back
+  (engine.Engine.set_context) and logs {"event": "taken_back", "words": [...]}.
   {"op": "ping"} -> {"ok": true}
   {"op": "save"} -> {"ok": true}
 
@@ -212,8 +216,11 @@ class Service:
             if ctx is not None and ctx != self._last_ctx:
                 prev_ctx = self.engine.context
                 self.engine.observe_context(ctx)
-                self.engine.set_context(ctx)
+                after = req.get("after") if isinstance(req.get("after"), str) else None
+                taken_back = self.engine.set_context(ctx, after=after)
                 self._last_ctx = ctx
+                if taken_back:  # deleted in the app right before new input
+                    self.write_log({"ts": int(time.time() * 1000), "event": "taken_back", "words": taken_back})
                 if self.engine.context != prev_ctx:
                     with self._state_lock:
                         self._ctx_gen += 1

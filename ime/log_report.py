@@ -6,12 +6,13 @@ local midnight, so a daily run reports yesterday; --now ends at this moment),
 next to the N days before them: how often the first candidate was the word,
 how much of each word was typed (first symbol per character, mixed, or spelled
 out), keys per character, how words were picked, Backspace use, latency, the
-words that ranked worst, the commits redone (another word typed the same
-right after: a wrong pick taken back), and the words given up before commit
-(Esc, or every symbol deleted), each with its retry (the next commit within
-a minute, if it starts with the same Zhuyin symbol) and the abandon rate of
-each way of typing, counting only abandons retried so. The report quotes typed words,
-so keep its output private (results/ is not tracked).
+words that ranked worst, the commits redone (another word typed the same right
+after: a wrong pick taken back), the commits deleted in the app right before
+new input (which the daemon unlearns), and the words given up before commit
+(Esc, or every symbol deleted), each with its retry (the next commit within a
+minute, if it starts with the same Zhuyin symbol) and the abandon rate of each
+way of typing, counting only abandons retried so. The report quotes typed
+words, so keep its output private (results/ is not tracked).
 
 With --replay, the commits and abandoned words logged with their context
 (the text they were ranked after) are ranked again by the engine as it is
@@ -54,8 +55,10 @@ SHOWN_ABANDONS = 20  # latest abandoned words listed
 
 
 def load(path):
-    """Commits (entries with a word) and abandoned words, each oldest first."""
-    entries, abandons = [], []
+    """Commits (entries with a word), abandoned words, and commits taken
+    back (deleted right before new input; see engine.Engine.set_context),
+    each oldest first."""
+    entries, abandons, taken_back = [], [], []
     with open(path, encoding="utf-8") as f:
         for line in f:
             try:
@@ -64,7 +67,11 @@ def load(path):
                 continue
             if not isinstance(entry, dict) or not isinstance(entry.get("ts"), (int, float)):
                 continue
-            if entry.get("event") == "abandon":
+            if entry.get("event") == "taken_back":
+                words = entry.get("words")
+                if isinstance(words, list) and words and all(isinstance(w, str) for w in words):
+                    taken_back.append(entry)
+            elif entry.get("event") == "abandon":
                 if isinstance(entry.get("symbols"), str) and entry["symbols"]:
                     shown = entry.get("shown")
                     if not (isinstance(shown, list) and all(isinstance(w, str) for w in shown)):
@@ -78,7 +85,8 @@ def load(path):
                 entries.append(entry)
     entries.sort(key=lambda e: e["ts"])
     abandons.sort(key=lambda e: e["ts"])
-    return entries, abandons
+    taken_back.sort(key=lambda e: e["ts"])
+    return entries, abandons, taken_back
 
 
 @functools.cache
@@ -344,7 +352,7 @@ def main():
     if args.worst < 0:
         ap.error("--worst must not be negative")
 
-    entries, abandons = load(args.log)
+    entries, abandons, taken_back = load(args.log)
     if args.now:
         end = time.time() * 1000
         start = end - args.days * 86400 * 1000
@@ -383,6 +391,7 @@ def main():
 
     in_now = {id(e) for e in now}
     redos = [(a, b) for a, b in all_redos if id(a) in in_now]
+    deleted = [t for t in taken_back if start <= t["ts"] < end]
     print("## 誤送出後重打\n")
     if redos:
         print(f"{REDO_MS // 1000} 秒內用同一串注音改送出別的詞，前一次當作選錯（不算進「扣掉誤送出」的首選命中）：\n")
@@ -397,6 +406,13 @@ def main():
     else:
         print("沒有。")
     print()
+    print("## 送出後刪掉、接著又打字（已取消學習）\n")
+    if deleted:
+        words = collections.Counter(w for t in deleted for w in t["words"])
+        listed = "、".join(w + (f" ×{n}" if n > 1 else "") for w, n in words.most_common())
+        print(f"{len(deleted)} 次，共 {sum(words.values())} 個詞：{listed}\n")
+    else:
+        print("沒有。\n")
     abandon_report(retries(gave_up, entries), now)
     if args.replay:
         replay_report(now, retries(gave_up, entries), args.worst)

@@ -186,6 +186,13 @@ LM_READING_SHARE = 0.005  # and a reading it joins it with: this share of the ch
 # PICK_MIN_SYMBOLS symbols; shorter abbreviations (ㄓㄉ) mean too many things.
 PICK_BONUS = 3.0
 PICK_MIN_SYMBOLS = 3
+# Committed words deleted in the app are taken back (unlearned) when it looks
+# like a correction: at most CORRECTION_MAX_WORDS of them, the newest
+# committed at most CORRECTION_SECONDS before new input starts. Deleting a
+# longer stretch, or a while later (typing words only to choose them, then
+# clearing them), keeps what they taught.
+CORRECTION_MAX_WORDS = 2
+CORRECTION_SECONDS = 30
 PHRASE_READINGS = 16  # readings indexed per learned phrase (its pieces' combined, commonest first)
 QUANTIZE_BITS = 4  # default MLX weight quantization for ContextLM (None = full precision)
 # Each scoring round covers this many pages of bounded words: a forward pass
@@ -211,6 +218,19 @@ def is_traditional(word):
     return True
 
 
+def deleted_to(rest, text):
+    """Whether the app's text before the cursor, `text`, is our context with
+    its end deleted, leaving `rest`. An empty field is more likely a new one
+    (a message sent) than all text deleted, and a short text must match
+    exactly; `text` may run further back than `rest` when our context was
+    cut to the app's window."""
+    if not text:
+        return False
+    if len(text) < CONTEXT_OVERLAP_MIN:
+        return rest == text
+    return rest.endswith(text) or (len(rest) >= CONTEXT_OVERLAP_MIN and text.endswith(rest))
+
+
 def overlap(old, new):
     """Length of the longest end of `old` that `new` starts with."""
     for n in range(min(len(old), len(new)), 0, -1):
@@ -220,11 +240,14 @@ def overlap(old, new):
 
 
 class HistoryEntry(
-    collections.namedtuple("HistoryEntry", "text prev learned english pick", defaults=(None,))
+    collections.namedtuple(
+        "HistoryEntry", "text prev learned english pick committed_at", defaults=(None, None)
+    )
 ):
     """One piece of the context: its text, the previous word before it, the
-    (word, prev) pairs it taught, whether it counted an English term, and the
-    (symbols, word) pick it recorded, if any."""
+    (word, prev) pairs it taught, whether it counted an English term, the
+    (symbols, word) pick it recorded, if any, and when it was committed
+    (time.monotonic(); None for text the input method did not commit)."""
 
 
 class Counts:
@@ -1278,14 +1301,14 @@ class Engine:
         if symbols and len(symbols) >= PICK_MIN_SYMBOLS:
             pick = (symbols, word)
             self.personal.learn_pick(symbols, word)
-        self.history.append(HistoryEntry(word, learned[0][1], learned, english, pick))
+        self.history.append(HistoryEntry(word, learned[0][1], learned, english, pick, time.monotonic()))
         self._invalidate_matches(pieces + (word,))
         self._append_context(word)
 
     def commit_english(self, word):
         """Commit an English word typed outside the candidates (Shift+letter)."""
         english = self.observe_english(word)
-        self.history.append(HistoryEntry(word, self.prev, [], english))
+        self.history.append(HistoryEntry(word, self.prev, [], english, None, time.monotonic()))
         self.prev = None
         self._append_context(word)
 
@@ -1295,23 +1318,30 @@ class Engine:
         self.prev = None
         self._append_context(text)
 
-    def set_context(self, text):
+    def set_context(self, text, after=None):
         """Align the LM's context with the text before the cursor in the app.
 
-        No-op when it already ends that way (our own commits). When it is our
-        context plus more (a space or English typed past the input method),
-        only the addition is fed; otherwise the LM is re-primed. The previous
-        word is kept only if the text still ends with it.
+        No-op when it already ends that way (our own commits). When our last
+        commits were deleted there and new input starts soon after, they are
+        taken back first (see _take_back_deleted). When it is our context
+        plus more (a space or English typed past the input method), only the
+        addition is fed; otherwise the LM is re-primed. The previous word is
+        kept only if the text still ends with it. `after`: the first few
+        characters after the cursor, if the app says. Returns the words taken
+        back.
         """
         text = text[-CLIENT_CONTEXT_CHARS:]
         if self.context.endswith(text) and (text or not self.context):
-            return
+            return []
+        taken_back = self._take_back_deleted(text, after)
+        if self.context.endswith(text) and (text or not self.context):
+            return taken_back
         shared = overlap(self.context, text)
         if text and shared >= min(len(text), CONTEXT_OVERLAP_MIN):
             self.prev = None  # something now sits between the last word and the next
             self.history.append(HistoryEntry(text[shared:], None, [], False))
             self._extend_context(text[shared:])
-            return
+            return taken_back
         self.context = text
         self.history.clear()  # it no longer lines up with the context
         self._forget_scores()
@@ -1319,6 +1349,39 @@ class Engine:
             self.prev = None
         if self.lm:
             self.lm.reset(text)
+        return taken_back
+
+    def _take_back_deleted(self, text, after):
+        """If the app's text `text` is our context without its last few
+        history entries, those were deleted there. Commits among them are
+        unlearned when it looks like a correction: at most
+        CORRECTION_MAX_WORDS, the newest at most CORRECTION_SECONDS old now
+        that new input starts. Not when they are still right after the
+        cursor (`after`): the cursor was moved back over them. Returns the
+        words taken back, oldest first."""
+        removed = 0
+        commits = []
+        for k, entry in enumerate(reversed(self.history), 1):
+            removed += len(entry.text)
+            if entry.committed_at is not None:
+                commits.append(entry)
+            if len(commits) > CORRECTION_MAX_WORDS or removed > len(self.context):
+                return []
+            rest = self.context[: len(self.context) - removed]
+            if not deleted_to(rest, text):
+                continue
+            gone = self.context[len(rest):]
+            if after and gone[: len(after)] == after[: len(gone)]:
+                return []  # not deleted: the cursor is before it
+            if not commits or time.monotonic() - commits[0].committed_at > CORRECTION_SECONDS:
+                return []
+            for _ in range(k):
+                self._pop_entry()
+            self._forget_scores()
+            if self.lm:
+                self.lm.reset(self.context[-CLIENT_CONTEXT_CHARS:])
+            return [c.text for c in reversed(commits)]
+        return []
 
     def _unlearn(self, entry):
         for piece, piece_prev in reversed(entry.learned):
@@ -1337,15 +1400,21 @@ class Engine:
         """Take back the last commit, and what it taught."""
         if not self.history:
             return None
+        entry = self._pop_entry()
+        self._forget_scores()
+        if self.lm:
+            self.lm.reset(self.context[-CLIENT_CONTEXT_CHARS:])
+        return entry.text
+
+    def _pop_entry(self):
+        """Drop the last history entry from the context and unlearn what it
+        taught (the caller forgets the LM scores and re-primes the LM)."""
         entry = self.history.pop()
         self._unlearn(entry)
         self.prev = entry.prev
         self.context = self.context[: max(0, len(self.context) - len(entry.text))]
-        self._forget_scores()
         self._invalidate_matches([p for p, _ in entry.learned] if entry.learned else None)
-        if self.lm:
-            self.lm.reset(self.context[-CLIENT_CONTEXT_CHARS:])
-        return entry.text
+        return entry
 
 
 class Storage(collections.namedtuple("Storage", "path shared_dir machine")):

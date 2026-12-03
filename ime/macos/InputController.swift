@@ -49,6 +49,7 @@ final class BestJueinInputController: IMKInputController {
     private var symbols: [String] = []
     private var keys: [String] = []
     private var context: String?  // text before the cursor when composing began
+    private var contextAfter: String?  // and the first few characters after it
     private var candidates: [String] = []
     private var total = 0
     private var rankedFor = ""  // the symbols `candidates` answer
@@ -135,8 +136,10 @@ final class BestJueinInputController: IMKInputController {
                 // may not show it yet, so its text would be out of date.
                 commit(.highlighted, client: client, strict: false)
                 context = nil
+                contextAfter = nil
             } else {
                 context = textBeforeCursor(client)
+                contextAfter = textAfterCursor(client)
             }
             markEnglish(chars, client: client)
             return true
@@ -209,6 +212,7 @@ final class BestJueinInputController: IMKInputController {
             if !composing {
                 if tones.contains(symbol) { return false }  // a lone space or 3/4/6/7
                 context = textBeforeCursor(client)
+                contextAfter = textAfterCursor(client)
                 keys = []
             }
             symbols.append(symbol)
@@ -249,6 +253,7 @@ final class BestJueinInputController: IMKInputController {
         insert(word, client: client)
         EngineClient.shared.send([
             "op": "commit_english", "word": word, "context": context ?? NSNull(),
+            "after": contextAfter ?? NSNull(),
         ])
     }
 
@@ -279,7 +284,7 @@ final class BestJueinInputController: IMKInputController {
     }
 
     private func rankRequest(_ text: String) -> [String: Any] {
-        ["op": "rank", "symbols": text, "context": context ?? NSNull()]
+        ["op": "rank", "symbols": text, "context": context ?? NSNull(), "after": contextAfter ?? NSNull()]
     }
 
     private func accept(_ reply: [String: Any]?, for text: String) {
@@ -342,7 +347,8 @@ final class BestJueinInputController: IMKInputController {
             "candidates": total, "ms": lastMs,
         ]
         EngineClient.shared.send([
-            "op": "commit", "word": word, "context": context ?? NSNull(), "log": log,
+            "op": "commit", "word": word, "context": context ?? NSNull(),
+            "after": contextAfter ?? NSNull(), "log": log,
         ])
         clear()
     }
@@ -421,5 +427,17 @@ final class BestJueinInputController: IMKInputController {
         let start = max(0, range.location - 200)
         let before = NSRange(location: start, length: range.location - start)
         return client.attributedSubstring(from: before)?.string
+    }
+
+    /// Up to 10 characters after the cursor, nil when the app does not say:
+    /// with it the engine tells words deleted from words the cursor moved
+    /// back over.
+    private func textAfterCursor(_ client: IMKTextInput) -> String? {
+        let range = client.selectedRange()
+        guard range.location != NSNotFound else { return nil }
+        let start = range.location + range.length
+        let length = min(10, max(0, client.length() - start))
+        if length == 0 { return "" }
+        return client.attributedSubstring(from: NSRange(location: start, length: length))?.string
     }
 }

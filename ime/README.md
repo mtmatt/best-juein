@@ -9,7 +9,11 @@ Two parts:
   logged to `data/personal/ime_log.jsonl` (keys, rank, latency, the word), and
   so is each word given up before commit (Esc, or every symbol deleted: the
   Zhuyin typed and the first page it showed), which is never learned. Both
-  record the last 50 characters of the text they were ranked after.
+  record the last 50 characters of the text they were ranked after. When
+  the last one or two committed words are deleted in the app and new input
+  starts within 30 seconds, the daemon takes back what they taught (logged as
+  `taken_back`); deleting a longer stretch, or later, keeps it, and so does
+  moving the cursor back over them (when the app tells what follows it).
 - `macos/` — the input method itself (Swift, InputMethodKit). It starts the
   daemon when it cannot connect, so there is nothing else to launch.
 
