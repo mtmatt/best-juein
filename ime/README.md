@@ -5,20 +5,21 @@ Two parts:
 - `server.py` — the ranking daemon (Python, MLX). Wraps `engine.Engine`
   behind a Unix socket at `~/Library/Application Support/BestJuein/engine.sock`
   (folder mode 0700, so only this user can connect). Logs to `server.log` in
-  that folder. Personal counts: `data/personal/model.json`; each commit is
+  that folder. Personal counts: `data/personal/model.json`, or with sync on
+  this machine's file in the shared folder (see below); each commit is
   logged to `data/personal/ime_log.jsonl` (keys, rank, latency, the word), and
   so is each word given up before commit (Esc, or every symbol deleted: the
   Zhuyin typed and the first page it showed), which is never learned. Both
   record the last 50 characters of the text they were ranked after. When
-  the last one or two committed words are deleted in the app and new input
-  starts within 30 seconds, the daemon takes back what they taught (logged as
-  `taken_back`); deleting a longer stretch, or later, keeps it, and so does
-  moving the cursor back over them (when the app tells what follows it).
+  the last one or two committed words are deleted in the app (with Delete
+  or Backspace) and new input starts within 30 seconds, the daemon takes
+  back what they taught (logged as `taken_back`); deleting a longer stretch,
+  or later, keeps it, and so does moving the cursor back over them.
 - `macos/` — the input method itself (Swift, InputMethodKit). It starts the
   daemon when it cannot connect, so there is nothing else to launch.
 
-Do not run `proto.py` while the input method is in use: both write
-`data/personal/model.json`.
+Do not run `proto.py` while the input method is in use: both write the
+personal counts.
 
 ## Build
 
@@ -103,8 +104,12 @@ up all the others', so nothing is overwritten; another machine's learning
 shows within about 20 commits. `ime/sync.py status` lists the machines' files,
 `ime/sync.py disable` brings this machine's counts back to
 `data/personal/model.json`. The folder holds what you typed: choose one only
-you can read. In iCloud Drive, set the folder to Keep Downloaded; if iCloud
-evicts this machine's file anyway, the daemon stops instead of starting empty.
+you can read. In iCloud Drive, set the folder to Keep Downloaded. If this
+machine's file is missing after it was saved there (iCloud Drive signed out
+or still downloading) or cannot be read, the daemon stops instead of starting
+empty; if that file is really gone, `ime/sync.py disable` then `enable`
+starts over. The file holds no text you typed beyond words and their counts:
+English terms' occurrences are kept as hashes.
 If both Macs already learned from the same `data/personal/messages.jsonl`,
 enable sync on one with its counts and start the other from an empty
 `model.json` (move it away first), or those messages count twice.
@@ -141,6 +146,12 @@ It stops the ranking daemon while saving.
 ## Uninstall
 
 Remove it from Input Sources, then:
+
+```bash
+ime/agent.sh uninstall
+```
+
+if you installed the launchd agent (or it starts the daemon again at login), and
 
 ```bash
 pkill -x Shouma; pkill -f ime/server.py; rm -rf ~/Library/Input\ Methods/Shouma.app

@@ -21,6 +21,7 @@ Self-test (correctness and latency, no UI):
 
 import argparse
 import collections
+import hashlib
 import itertools
 import json
 import math
@@ -231,6 +232,15 @@ def deleted_to(rest, text):
     return rest.endswith(text) or (len(rest) >= CONTEXT_OVERLAP_MIN and text.endswith(rest))
 
 
+OCCURRENCE_HASH = re.compile(r"[0-9a-f]{16}")
+
+
+def occurrence_key(text):
+    """What an English term's occurrence is remembered by: a hash of it and
+    the characters before it, so the synced counts file holds no text."""
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 def overlap(old, new):
     """Length of the longest end of `old` that `new` starts with."""
     for n in range(min(len(old), len(new)), 0, -1):
@@ -293,6 +303,36 @@ class Counts:
 SHARED_FILE = re.compile(r"model-[A-Za-z0-9-]+\.json")  # not "model-x 2.json" (sync conflicts)
 
 
+SHARED_MARK = os.path.join(SUPPORT, "shared-counts")  # the shared counts file this machine wrote
+
+
+def remember_shared_file(path):
+    """Note that this machine's counts file exists in the shared folder."""
+    if saved_shared_file(path):
+        return
+    os.makedirs(SUPPORT, mode=0o700, exist_ok=True)
+    with open(SHARED_MARK, "w", encoding="utf-8") as f:
+        f.write(path)
+
+
+def forget_shared_file():
+    """Forget which shared counts file this machine wrote (sync turned off,
+    or its file is gone for good)."""
+    try:
+        os.remove(SHARED_MARK)
+    except FileNotFoundError:
+        pass
+
+
+def saved_shared_file(path):
+    """Whether this machine saved its counts at `path` before."""
+    try:
+        with open(SHARED_MARK, encoding="utf-8") as f:
+            return f.read() == path
+    except OSError:
+        return False
+
+
 def evicted_name(name):
     """The file an iCloud placeholder (.<name>.icloud) stands for, else None."""
     if name.startswith(".") and name.endswith(".icloud"):
@@ -346,11 +386,23 @@ class PersonalModel:
         if shared_dir and not fetch_from_icloud(path):
             # Starting empty would overwrite this machine's history at the next save.
             raise RuntimeError(f"{path} is still in iCloud; keep the folder downloaded")
+        if shared_dir and not os.path.exists(path) and saved_shared_file(path):
+            # It was there before: the folder is not synced yet (iCloud signed
+            # out, still downloading). Starting empty would write a file that
+            # then fights the real one.
+            raise RuntimeError(
+                f"{path} is missing though counts were saved there; is iCloud Drive ready? "
+                "If the file is really gone, run ime/sync.py disable, then enable."
+            )
         if os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
             self.own = Counts.from_json(data)
-            self.seen.update((key, None) for key in data.get("english_seen", []))
+            # Older files kept the text itself; it is hashed from now on.
+            self.seen.update(
+                (key if OCCURRENCE_HASH.fullmatch(key) else occurrence_key(key), None)
+                for key in data.get("english_seen", []) if isinstance(key, str)
+            )
         self.summed = Counts()
         self._others = {}  # path -> (mtime, Counts) of the other machines' files
         # At start-up, wait for evicted files: summing without them could make
@@ -497,7 +549,11 @@ class PersonalModel:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
+        if shared_dir:
+            remember_shared_file(path)
 
         updates = {}
         present = set()
@@ -647,7 +703,8 @@ class Engine:
         )
         self.context = ""
         self.prev = None
-        # One HistoryEntry per piece of context since the last re-prime, for
+        # One HistoryEntry per piece of context since the last re-prime (older
+        # ones may already have scrolled out of a context cut to the window), for
         # undo; bounded, as the daemon runs for days.
         self.history = collections.deque(maxlen=50)
         self.pieces = {}  # composed candidate -> the lexicon words it joins
@@ -734,6 +791,19 @@ class Engine:
         for groups in [g for g in self._raw_matches if tuple(x[0] for x in g) in key0s]:
             del self._raw_matches[groups]
         self._invalidate_matches((text,))
+
+    def _remove_phrase(self, text):
+        """Stop offering a learned phrase (its count went back to nothing)."""
+        _, readings = self._phrases.pop(text)
+        key0s = {tuple(s[0] for s in r) for r in readings}
+        for key0 in key0s:
+            self.index[key0] = [(w, r) for w, r in self.index[key0] if w != text]
+            for groups in self._matches_by_key0.pop(key0, ()):
+                self._matches.pop(groups, None)
+        for groups in [g for g in self._raw_matches if tuple(x[0] for x in g) in key0s]:
+            del self._raw_matches[groups]
+        self._beam_states.clear()
+        self._beam_steps.clear()
 
     def _readings_by_use(self, word):
         """A lexicon word's readings; a character's commonest in words first."""
@@ -1107,7 +1177,7 @@ class Engine:
             if prev_n:
                 p += c * self.personal.bi[(self.prev, w)] / prev_n
             bonus = PICK_BONUS * math.log1p(picked[w]) if w in picked else 0.0
-            return (-cands[w], 1, math.log(p) + bonus, freq)
+            return (-cands[w], 1, math.log(max(p, 1e-300)) + bonus, freq)
 
         def score_now(words):
             nonlocal lm_ms
@@ -1216,12 +1286,11 @@ class Engine:
         """Text joins the context: the LM is fed it, or re-primed past the cap."""
         self.context += text
         self._forget_scores()
-        if not self.lm:
-            return
         if len(self.context) > MAX_CONTEXT_CHARS:
             self.context = self.context[-CLIENT_CONTEXT_CHARS:]
-            self.lm.reset(self.context)
-        else:
+            if self.lm:
+                self.lm.reset(self.context)
+        elif self.lm:
             self.lm.feed(text)
 
     def observe_english(self, word):
@@ -1245,7 +1314,7 @@ class Engine:
             del self._typed_unseen[word]
         return True
 
-    def observe_context(self, text):
+    def observe_context(self, text, cut=None):
         """Learn English terms from the text before the cursor, each occurrence once.
 
         An occurrence is identified by the term and the OCCURRENCE_PREFIX
@@ -1253,14 +1322,16 @@ class Engine:
         after it. In a full window, terms too close to its start are skipped
         (their prefix shifts as the window slides), as is a term ending at the
         cursor (it may be half typed). The first sighting of a term just typed
-        is that same occurrence, already counted.
+        is that same occurrence, already counted. `cut`: whether the front
+        end cut the text at its window; None (unknown) judges by length, which
+        an emoji (two UTF-16 units there, one character here) can fool.
         """
-        full = len(text) >= CLIENT_CONTEXT_CHARS
+        full = cut if cut is not None else len(text) >= CLIENT_CONTEXT_CHARS
         for m in english_terms(text):
             if (full and m.start() < OCCURRENCE_PREFIX) or m.end() == len(text):
                 continue
             word = m.group()
-            key = text[max(0, m.start() - OCCURRENCE_PREFIX): m.start()] + word
+            key = occurrence_key(text[max(0, m.start() - OCCURRENCE_PREFIX): m.start()] + word)
             if not self.personal.first_sighting(key):
                 continue
             if not self._take_typed(word):
@@ -1318,22 +1389,35 @@ class Engine:
         self.prev = None
         self._append_context(text)
 
-    def set_context(self, text, after=None):
+    def set_context(self, text, after=None, deleted=None):
         """Align the LM's context with the text before the cursor in the app.
 
-        No-op when it already ends that way (our own commits). When our last
-        commits were deleted there and new input starts soon after, they are
-        taken back first (see _take_back_deleted). When it is our context
-        plus more (a space or English typed past the input method), only the
-        addition is fed; otherwise the LM is re-primed. The previous word is
-        kept only if the text still ends with it. `after`: the first few
-        characters after the cursor, if the app says. Returns the words taken
-        back.
+        No-op when it already ends that way (our own commits). When it lacks
+        our last commits: if a deleting key reached the app (`deleted`, how
+        many since our last commit, counted by the front end; None if
+        unknown), they were deleted there and may be taken back (see
+        _take_back); if not, the app has not shown them yet, and our context
+        stays. When it is our context plus more (a space or English typed
+        past the input method), only the addition is fed; otherwise the LM is
+        re-primed. The previous word is kept only if the text still ends with
+        it. `after`: the first few characters after the cursor, if the app
+        says; when it starts with our missing entries, the cursor was moved
+        back over them, and the LM is re-primed. Returns the words taken back.
         """
         text = text[-CLIENT_CONTEXT_CHARS:]
         if self.context.endswith(text) and (text or not self.context):
             return []
-        taken_back = self._take_back_deleted(text, after)
+        taken_back = []
+        trailing = self._trailing_entries(text)
+        if trailing is not None:
+            k, commits = trailing
+            gone = "".join(e.text for e in list(self.history)[-k:])
+            if after and gone[: len(after)] == after[: len(gone)]:
+                pass  # the cursor was moved back over them: re-primed below
+            elif not (deleted and deleted > 0):
+                return []  # the app has not shown our last commits yet: keep our context
+            else:
+                taken_back = self._take_back(k, commits)
         if self.context.endswith(text) and (text or not self.context):
             return taken_back
         shared = overlap(self.context, text)
@@ -1351,14 +1435,11 @@ class Engine:
             self.lm.reset(text)
         return taken_back
 
-    def _take_back_deleted(self, text, after):
+    def _trailing_entries(self, text):
         """If the app's text `text` is our context without its last few
-        history entries, those were deleted there. Commits among them are
-        unlearned when it looks like a correction: at most
-        CORRECTION_MAX_WORDS, the newest at most CORRECTION_SECONDS old now
-        that new input starts. Not when they are still right after the
-        cursor (`after`): the cursor was moved back over them. Returns the
-        words taken back, oldest first."""
+        history entries (at most CORRECTION_MAX_WORDS of them commits), the
+        app does not show those: (how many, the commits among them, newest
+        first); else None. Deleted there, or not shown yet."""
         removed = 0
         commits = []
         for k, entry in enumerate(reversed(self.history), 1):
@@ -1366,26 +1447,31 @@ class Engine:
             if entry.committed_at is not None:
                 commits.append(entry)
             if len(commits) > CORRECTION_MAX_WORDS or removed > len(self.context):
-                return []
-            rest = self.context[: len(self.context) - removed]
-            if not deleted_to(rest, text):
-                continue
-            gone = self.context[len(rest):]
-            if after and gone[: len(after)] == after[: len(gone)]:
-                return []  # not deleted: the cursor is before it
-            if not commits or time.monotonic() - commits[0].committed_at > CORRECTION_SECONDS:
-                return []
-            for _ in range(k):
-                self._pop_entry()
-            self._forget_scores()
-            if self.lm:
-                self.lm.reset(self.context[-CLIENT_CONTEXT_CHARS:])
-            return [c.text for c in reversed(commits)]
-        return []
+                return None
+            if deleted_to(self.context[: len(self.context) - removed], text):
+                return k, commits
+        return None
+
+    def _take_back(self, k, commits):
+        """The last k history entries were deleted in the app (the caller saw
+        a deleting key, and they are not right after the cursor). Their
+        commits are unlearned when it looks like a correction: the newest at
+        most CORRECTION_SECONDS old now that new input starts. Returns the
+        words taken back, oldest first."""
+        if not commits or time.monotonic() - commits[0].committed_at > CORRECTION_SECONDS:
+            return []
+        for _ in range(k):
+            self._pop_entry()
+        self._forget_scores()
+        if self.lm:
+            self.lm.reset(self.context[-CLIENT_CONTEXT_CHARS:])
+        return [c.text for c in reversed(commits)]
 
     def _unlearn(self, entry):
         for piece, piece_prev in reversed(entry.learned):
             self.personal.learn(piece, piece_prev, sign=-1)
+            if piece in self._phrases and self.personal.uni[piece] <= 0:
+                self._remove_phrase(piece)
         if entry.pick:
             self.personal.learn_pick(*entry.pick, sign=-1)
         if entry.english:
@@ -1413,7 +1499,7 @@ class Engine:
         self._unlearn(entry)
         self.prev = entry.prev
         self.context = self.context[: max(0, len(self.context) - len(entry.text))]
-        self._invalidate_matches([p for p, _ in entry.learned] if entry.learned else None)
+        self._invalidate_matches([p for p, _ in entry.learned])
         return entry
 
 

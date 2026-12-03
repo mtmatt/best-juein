@@ -13,8 +13,9 @@ them back, keeping the old local file as a timestamped backup. Both stop the
 ranking daemon first, so it saves, and hold its lock until done so none can
 start meanwhile; the input method starts it again on the next keystroke.
 
-In iCloud Drive, keep the folder downloaded (Finder: Keep Downloaded): an
-evicted file stops the daemon rather than let it start from nothing.
+In iCloud Drive, keep the folder downloaded (Finder: Keep Downloaded). A
+file iCloud has not delivered (evicted, or missing after this machine saved
+it there) stops the daemon rather than let it start from nothing.
 
 Usage: .venv/bin/python ime/sync.py enable|disable|status [DIR]
 """
@@ -65,7 +66,10 @@ def hold_daemon_lock():
         pass
     lock.seek(0)
     text = lock.read().strip()
-    pids = [int(text)] if text.isdigit() else daemon_pids()
+    # The pid in the lock file is the last daemon's; another tool holding the
+    # lock writes none, and the pid may since belong to something else.
+    running = daemon_pids()
+    pids = [int(text)] if text.isdigit() and int(text) in running else running
     for pid in pids:
         try:
             os.kill(pid, signal.SIGTERM)
@@ -192,6 +196,10 @@ def main():
             if not eg.fetch_from_icloud(path):
                 sys.exit(f"{path} is in iCloud only; download it first. Nothing changed")
         put_counts(now.path, target)
+        if os.path.exists(target):
+            eg.remember_shared_file(target)  # from now on its absence means iCloud is not ready
+        else:
+            eg.forget_shared_file()
         put_record(os.path.dirname(now.path), target_dir)
         write_config(target_dir)
         print(f"sync on: {target_dir}")
@@ -203,6 +211,7 @@ def main():
         put_counts(now.path, eg.PERSONAL)
         put_record(now.shared_dir, os.path.dirname(eg.PERSONAL))
         write_config(None)
+        eg.forget_shared_file()
         print("sync off: counts are local again (the shared folder is left as it is)")
     lock.close()
 

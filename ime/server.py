@@ -20,9 +20,11 @@ One JSON object per line in each direction:
   {"op": "abandon", "log": {...}} -> {"ok": true}
       a word given up before commit: appends "log" to ime_log.jsonl
       with "event": "abandon" and the context; nothing is learned
-  Any op with a "context" that shows the last commits deleted (and "after",
-  the text after the cursor, not starting with them), new input starting
-  within CORRECTION_SECONDS of the commit, takes them back
+  A request's "context" may come with "cut" (the front end cut it at its
+  window), "after" (the text after the cursor) and "deleted" (deleting keys
+  sent to the app since the last commit). One that shows the last commits
+  deleted (with "deleted" over 0, "after" not starting with them), new input
+  starting within CORRECTION_SECONDS of the commit, takes them back
   (engine.Engine.set_context) and logs {"event": "taken_back", "words": [...]}.
   {"op": "ping"} -> {"ok": true}
   {"op": "save"} -> {"ok": true}
@@ -60,6 +62,12 @@ SAVE_EVERY = 20
 # the typing report can rank them again as they were typed (ime/log_report.py
 # --replay). Enough for the LM's view of the sentence, not whole messages.
 LOG_CONTEXT_CHARS = 50
+
+
+def valid_word(word):
+    """A word that can be learned: text without control characters (a tab
+    would break the counts file's bigram keys)."""
+    return isinstance(word, str) and word != "" and all(c.isprintable() for c in word)
 
 
 class Service:
@@ -115,8 +123,8 @@ class Service:
                 with self._save_lock:
                     try:
                         result = eg.PersonalModel.write_and_scan(snapshot, wait=False)
-                    except OSError as exc:
-                        print(f"async save failed: {exc}", flush=True)
+                    except Exception as exc:  # the save thread must outlive any one save
+                        print(f"async save failed: {exc!r}", flush=True)
                         continue
                     with self.lock:
                         if self.engine.personal.apply_others(result):
@@ -195,6 +203,8 @@ class Service:
                 print(f"log write failed: {exc}", flush=True)
 
     def handle(self, req):
+        if not isinstance(req, dict):
+            return {"ok": False, "error": "a request is a JSON object"}
         op = req.get("op")
         if op == "save":
             self.flush_save()
@@ -215,9 +225,11 @@ class Service:
             ctx = req.get("context")
             if ctx is not None and ctx != self._last_ctx:
                 prev_ctx = self.engine.context
-                self.engine.observe_context(ctx)
+                cut = req.get("cut") if isinstance(req.get("cut"), bool) else None
+                self.engine.observe_context(ctx, cut=cut)
                 after = req.get("after") if isinstance(req.get("after"), str) else None
-                taken_back = self.engine.set_context(ctx, after=after)
+                deleted = req.get("deleted") if isinstance(req.get("deleted"), int) else None
+                taken_back = self.engine.set_context(ctx, after=after, deleted=deleted)
                 self._last_ctx = ctx
                 if taken_back:  # deleted in the app right before new input
                     self.write_log({"ts": int(time.time() * 1000), "event": "taken_back", "words": taken_back})
@@ -234,6 +246,8 @@ class Service:
                     "ms": round(timing["total"], 1),
                 }
             if op == "commit":
+                if not valid_word(req.get("word")):
+                    return {"ok": False, "error": "bad word"}
                 # What it was ranked after: the text, and the word for the bigram.
                 context, prev = self.engine.context[-LOG_CONTEXT_CHARS:], self.engine.prev
                 # A word chosen below the first is remembered for its Zhuyin.
@@ -259,13 +273,17 @@ class Service:
                     self._save_event.set()
                 return {"ok": True}
             if op == "commit_text":
-                self.engine.commit_text(req.get("text", ""))
+                if not valid_word(req.get("text")):
+                    return {"ok": False, "error": "bad text"}
+                self.engine.commit_text(req["text"])
                 self._last_ctx = None
                 with self._state_lock:
                     self._ctx_gen += 1
                 return {"ok": True}
             if op == "commit_english":
-                self.engine.commit_english(req.get("word", ""))
+                if not valid_word(req.get("word")):
+                    return {"ok": False, "error": "bad word"}
+                self.engine.commit_english(req["word"])
                 self._last_ctx = None
                 with self._state_lock:
                     self._ctx_gen += 1
@@ -288,7 +306,7 @@ class Handler(socketserver.StreamRequestHandler):
                 service.end_request()
             self.wfile.write((json.dumps(reply, ensure_ascii=False) + "\n").encode())
             self.wfile.flush()
-            if req is not None:
+            if isinstance(req, dict):
                 service.maybe_precompute(req)
 
 

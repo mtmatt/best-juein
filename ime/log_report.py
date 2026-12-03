@@ -67,6 +67,14 @@ def load(path):
                 continue
             if not isinstance(entry, dict) or not isinstance(entry.get("ts"), (int, float)):
                 continue
+            # The daemon logs what the front end sent: fields of the wrong
+            # type are dropped rather than trusted.
+            for field, kind in (("symbols", str), ("how", str), ("context", str), ("prev", str)):
+                if field in entry and not isinstance(entry[field], kind):
+                    del entry[field]
+            keys = entry.get("keys")
+            if not (isinstance(keys, list) and all(isinstance(k, str) for k in keys)):
+                entry["keys"] = []
             if entry.get("event") == "taken_back":
                 words = entry.get("words")
                 if isinstance(words, list) and words and all(isinstance(w, str) for w in words):

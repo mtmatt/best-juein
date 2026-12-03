@@ -22,11 +22,13 @@ private let punctuation: [String: String] = [
     "\\": "、",
 ]
 private let pageSize = 4  // more is more to read
+private let maxSymbols = 40  // past this, ranking a word takes most of a second
+private let contextChars = 200  // text before the cursor sent; CLIENT_CONTEXT_CHARS in engine.py
 private let shiftDigits = Array("!@#$%^&*(".prefix(pageSize)).map(String.init)
 
 private enum Key {
     static let returnKey: UInt16 = 36, enter: UInt16 = 76, tab: UInt16 = 48
-    static let delete: UInt16 = 51, escape: UInt16 = 53
+    static let delete: UInt16 = 51, forwardDelete: UInt16 = 117, escape: UInt16 = 53
     static let left: UInt16 = 123, right: UInt16 = 124, down: UInt16 = 125, up: UInt16 = 126
     static let pageUp: UInt16 = 116, pageDown: UInt16 = 121
 }
@@ -50,6 +52,9 @@ final class BestJueinInputController: IMKInputController {
     private var keys: [String] = []
     private var context: String?  // text before the cursor when composing began
     private var contextAfter: String?  // and the first few characters after it
+    private var contextCut: Bool?  // whether `context` stops short of the document's start
+    private var contextDeleted = 0  // deleting keys the app got before `context` was read
+    private var deletedSinceInsert = 0  // deleting keys passed to the app since we last inserted text
     private var candidates: [String] = []
     private var total = 0
     private var rankedFor = ""  // the symbols `candidates` answer
@@ -95,18 +100,19 @@ final class BestJueinInputController: IMKInputController {
               let client = sender as? IMKTextInput else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.characters ?? ""
+        var appBehind = false  // we inserted text during this key: the app may not show it yet
 
         // Shortcuts pass through; finish any word first.
         if flags.contains(.command) || flags.contains(.control) || flags.contains(.option) {
             finishAll(client)
-            return false
+            return passToApp(event)
         }
 
         // Caps Lock: English goes straight to the app. Terms typed this way
         // are learned later, from the text before the cursor.
         if flags.contains(.capsLock) {
             finishAll(client)
-            return false
+            return passToApp(event)
         }
 
         if let word = english {
@@ -126,6 +132,7 @@ final class BestJueinInputController: IMKInputController {
                 return true
             }
             finishEnglish(client)  // then the key does what it does after any word
+            appBehind = true
         }
 
         // Shift+letter starts an English word: it and the letters after it stay
@@ -135,11 +142,9 @@ final class BestJueinInputController: IMKInputController {
                 // The engine already holds the word just committed; the app
                 // may not show it yet, so its text would be out of date.
                 commit(.highlighted, client: client, strict: false)
-                context = nil
-                contextAfter = nil
+                forgetContext()
             } else {
-                context = textBeforeCursor(client)
-                contextAfter = textAfterCursor(client)
+                readContext(client)
             }
             markEnglish(chars, client: client)
             return true
@@ -198,7 +203,7 @@ final class BestJueinInputController: IMKInputController {
         // this flag too, which is why this comes after the switch above.)
         if flags.contains(.numericPad) {
             if composing { commit(.highlighted, client: client, strict: false) }
-            return false
+            return passToApp(event)
         }
 
         if let mark = punctuation[chars] {
@@ -211,9 +216,12 @@ final class BestJueinInputController: IMKInputController {
         if !flags.contains(.shift), let symbol = dachen[chars] {
             if !composing {
                 if tones.contains(symbol) { return false }  // a lone space or 3/4/6/7
-                context = textBeforeCursor(client)
-                contextAfter = textAfterCursor(client)
+                if appBehind { forgetContext() } else { readContext(client) }
                 keys = []
+            }
+            if symbols.count >= maxSymbols {
+                NSSound.beep()
+                return true
             }
             symbols.append(symbol)
             keys.append(chars)
@@ -227,6 +235,16 @@ final class BestJueinInputController: IMKInputController {
 
         if composing {  // anything else: finish the word, then let the app have the key
             commit(.highlighted, client: client, strict: false)
+        }
+        return passToApp(event)
+    }
+
+    /// Lets the app have the key. A deleting key is counted: the engine
+    /// unlearns a commit deleted right before new input only after one, not
+    /// when the app is merely slow to show it (see deletedSinceInsert).
+    private func passToApp(_ event: NSEvent) -> Bool {
+        if event.keyCode == Key.delete || event.keyCode == Key.forwardDelete {
+            deletedSinceInsert += 1
         }
         return false
     }
@@ -251,10 +269,7 @@ final class BestJueinInputController: IMKInputController {
         guard let word = english else { return }
         english = nil
         insert(word, client: client)
-        EngineClient.shared.send([
-            "op": "commit_english", "word": word, "context": context ?? NSNull(),
-            "after": contextAfter ?? NSNull(),
-        ])
+        EngineClient.shared.send(["op": "commit_english", "word": word].merging(contextFields()) { a, _ in a })
     }
 
     /// Ends whatever is being typed: the Zhuyin word or the English one.
@@ -284,7 +299,7 @@ final class BestJueinInputController: IMKInputController {
     }
 
     private func rankRequest(_ text: String) -> [String: Any] {
-        ["op": "rank", "symbols": text, "context": context ?? NSNull(), "after": contextAfter ?? NSNull()]
+        ["op": "rank", "symbols": text].merging(contextFields()) { a, _ in a }
     }
 
     private func accept(_ reply: [String: Any]?, for text: String) {
@@ -346,10 +361,7 @@ final class BestJueinInputController: IMKInputController {
             "mode": "ime", "keys": keys, "symbols": text, "rank": index + 1,
             "candidates": total, "ms": lastMs,
         ]
-        EngineClient.shared.send([
-            "op": "commit", "word": word, "context": context ?? NSNull(),
-            "after": contextAfter ?? NSNull(), "log": log,
-        ])
+        EngineClient.shared.send(["op": "commit", "word": word, "log": log].merging(contextFields()) { a, _ in a })
         clear()
     }
 
@@ -372,6 +384,7 @@ final class BestJueinInputController: IMKInputController {
 
     private func insert(_ text: String, client: IMKTextInput) {
         client.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        deletedSinceInsert = 0
     }
 
     private func clear() {
@@ -417,14 +430,42 @@ final class BestJueinInputController: IMKInputController {
             stale: !fresh, footer: footer, caret: caret)
     }
 
-    /// Up to 200 characters before the cursor, "" at the start of a document,
-    /// nil when the app does not say. The 200 must match CLIENT_CONTEXT_CHARS
-    /// in engine.py.
+    /// Reads what surrounds the cursor as a word starts (see contextFields).
+    private func readContext(_ client: IMKTextInput) {
+        let range = client.selectedRange()
+        context = textBeforeCursor(client)
+        contextAfter = textAfterCursor(client)
+        contextCut = range.location == NSNotFound ? nil : range.location > contextChars
+        contextDeleted = deletedSinceInsert
+    }
+
+    /// For a word started right after we inserted text, which the app may
+    /// not show yet: the engine keeps its own record instead.
+    private func forgetContext() {
+        context = nil
+        contextAfter = nil
+        contextCut = nil
+        contextDeleted = 0
+    }
+
+    /// What the engine is told about the text around the cursor: before it
+    /// ("context", nil when unknown), whether that was cut at 200 characters
+    /// ("cut"), what follows it ("after"), and how many deleting keys the app
+    /// got since our last insert ("deleted").
+    private func contextFields() -> [String: Any] {
+        [
+            "context": context ?? NSNull(), "after": contextAfter ?? NSNull(),
+            "cut": contextCut ?? NSNull(), "deleted": contextDeleted,
+        ]
+    }
+
+    /// Up to contextChars characters before the cursor, "" at the start of a
+    /// document, nil when the app does not say.
     private func textBeforeCursor(_ client: IMKTextInput) -> String? {
         let range = client.selectedRange()
         guard range.location != NSNotFound else { return nil }
         if range.location == 0 { return "" }
-        let start = max(0, range.location - 200)
+        let start = max(0, range.location - contextChars)
         let before = NSRange(location: start, length: range.location - start)
         return client.attributedSubstring(from: before)?.string
     }

@@ -242,6 +242,8 @@ class ContextLM:
         ids = self._ids.get(text)
         if ids is None:
             ids = self.tokenizer.encode(text, add_special_tokens=False)
+            if len(self._ids) >= 50_000:  # every context and partial text passes here
+                self._ids.clear()
             self._ids[text] = ids
         return ids
 
