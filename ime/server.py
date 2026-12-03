@@ -40,6 +40,7 @@ import argparse
 import fcntl
 import json
 import os
+import shutil
 import signal
 import socket
 import socketserver
@@ -64,6 +65,46 @@ SAVE_EVERY = 20
 LOG_CONTEXT_CHARS = 50
 
 
+def log_month(path, tries=10):
+    """The month ("2026-12") of the first of a log file's first lines that
+    parses (read as bytes: a line cut short must not stop it), or None."""
+    try:
+        with open(path, "rb") as f:
+            for _ in range(tries):
+                line = f.readline()
+                if not line:
+                    return None
+                try:
+                    return time.strftime("%Y-%m", time.localtime(json.loads(line)["ts"] / 1000))
+                except (ValueError, KeyError, TypeError, OverflowError):
+                    continue
+    except OSError:
+        return None
+    return None
+
+
+def rotate_log(path, month):
+    """If the log at `path` holds another month than `month`, move it to
+    <name>-<its month>.jsonl beside it (appending, if that exists), so each
+    file holds one month and the current one stays small."""
+    held = log_month(path)
+    if held is None or held == month:
+        return
+    stem, ext = os.path.splitext(path)
+    archive = f"{stem}-{held}{ext}"
+    if not os.path.exists(archive):
+        os.replace(path, archive)
+        return
+    with open(path, "rb") as src, open(archive, "rb+") as dst:
+        dst.seek(0, os.SEEK_END)
+        if dst.tell():
+            dst.seek(-1, os.SEEK_END)
+            if dst.read(1) != b"\n":
+                dst.write(b"\n")  # or its last line and our first would run together
+        shutil.copyfileobj(src, dst)
+    os.remove(path)
+
+
 def valid_word(word):
     """A word that can be learned: text without control characters (a tab
     would break the counts file's bigram keys)."""
@@ -79,6 +120,7 @@ class Service:
         self._state_lock = threading.Lock()
         self._save_lock = threading.Lock()
         self._log_lock = threading.Lock()  # one writer of ime_log.jsonl at a time
+        self._log_month = None  # the month of the last line written (rotation checked for it)
         self.unsaved = 0
         self._last_ctx = None
         self._ctx_gen = 0
@@ -192,10 +234,20 @@ class Service:
 
     def write_log(self, entry):
         """Appends one JSON line to ime_log.jsonl: nothing without a log,
-        and an I/O error is only reported (logging must not stop learning)."""
+        and an I/O error is only reported (logging must not stop learning).
+        The first line of a new month moves the last month's lines aside
+        (see rotate_log)."""
         if not self.log_path:
             return
         with self._log_lock:
+            # The line's own time decides its month, so it lands in that file.
+            month = time.strftime("%Y-%m", time.localtime(entry["ts"] / 1000))
+            if self._log_month != month:
+                self._log_month = month  # once, even if it fails: never retried line after line
+                try:
+                    rotate_log(self.log_path, month)
+                except Exception as exc:  # a failed rotation must not stop logging
+                    print(f"log rotation failed: {exc!r}", flush=True)
             try:
                 with open(self.log_path, "a", encoding="utf-8") as f:
                     f.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -215,8 +267,8 @@ class Service:
                     context = self.engine.context[-LOG_CONTEXT_CHARS:]
                     prev = self.engine.prev
                 self.write_log({
-                    "ts": int(time.time() * 1000), "event": "abandon", **req["log"],
-                    "context": context, "prev": prev,
+                    "event": "abandon", **req["log"],
+                    "ts": int(time.time() * 1000), "context": context, "prev": prev,
                 })
             return {"ok": True}
         with self.lock:
@@ -262,8 +314,9 @@ class Service:
                 self.unsaved += 1
                 if isinstance(req.get("log"), dict):
                     self.write_log({
-                        "ts": int(time.time() * 1000), "word": req["word"], **req["log"],
-                        "context": context, "prev": prev,
+                        "word": req["word"], **req["log"],
+                        # Ours after the front end's fields: the line's month comes from ts.
+                        "ts": int(time.time() * 1000), "context": context, "prev": prev,
                     })
                 if self.unsaved >= SAVE_EVERY:
                     snapshot = self.engine.personal.snapshot_for_save()

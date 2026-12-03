@@ -31,6 +31,7 @@ import argparse
 import bisect
 import collections
 import functools
+import glob
 import json
 import os
 import statistics
@@ -54,43 +55,66 @@ HOW = {"esc": "Esc", "backspace": "退格刪光", "clear": "Shift+⌫"}
 SHOWN_ABANDONS = 20  # latest abandoned words listed
 
 
-def load(path):
+def lines(paths):
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                yield from f
+        except FileNotFoundError:  # moved aside by a rotation meanwhile
+            continue
+
+
+def log_files(path, since_ms):
+    """The log and those of its monthly archives (<name>-2026-11.jsonl, made
+    by ime/server.py) that may hold lines from `since_ms` on, oldest first:
+    from that month on, and the one before it too (in another time zone, a
+    month's last hours may be later than `since_ms` here)."""
+    stem, ext = os.path.splitext(path)
+    since = time.strftime("%Y-%m", time.localtime(since_ms / 1000))
+    months = {}
+    for p in glob.glob(f"{glob.escape(stem)}-[0-9][0-9][0-9][0-9]-[0-9][0-9]{glob.escape(ext)}"):
+        months[p[len(stem) + 1 : len(stem) + 8]] = p
+    later = [m for m in sorted(months) if m >= since]
+    earlier = [m for m in sorted(months) if m < since][-1:]
+    return [months[m] for m in earlier + later] + ([path] if os.path.exists(path) else [])
+
+
+def load(paths):
     """Commits (entries with a word), abandoned words, and commits taken
     back (deleted right before new input; see engine.Engine.set_context),
-    each oldest first."""
+    each oldest first, from the log files `paths`."""
     entries, abandons, taken_back = [], [], []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(entry, dict) or not isinstance(entry.get("ts"), (int, float)):
-                continue
-            # The daemon logs what the front end sent: fields of the wrong
-            # type are dropped rather than trusted.
-            for field, kind in (("symbols", str), ("how", str), ("context", str), ("prev", str)):
-                if field in entry and not isinstance(entry[field], kind):
-                    del entry[field]
-            keys = entry.get("keys")
-            if not (isinstance(keys, list) and all(isinstance(k, str) for k in keys)):
-                entry["keys"] = []
-            if entry.get("event") == "taken_back":
-                words = entry.get("words")
-                if isinstance(words, list) and words and all(isinstance(w, str) for w in words):
-                    taken_back.append(entry)
-            elif entry.get("event") == "abandon":
-                if isinstance(entry.get("symbols"), str) and entry["symbols"]:
-                    shown = entry.get("shown")
-                    if not (isinstance(shown, list) and all(isinstance(w, str) for w in shown)):
-                        entry["shown"] = []
-                    abandons.append(entry)
-            elif (
-                isinstance(entry.get("word"), str)
-                and entry["word"]
-                and isinstance(entry.get("rank") or 0, int)
-            ):
-                entries.append(entry)
+    for line in lines(paths):
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict) or not isinstance(entry.get("ts"), (int, float)):
+            continue
+        # The daemon logs what the front end sent: fields of the wrong
+        # type are dropped rather than trusted.
+        for field, kind in (("symbols", str), ("how", str), ("context", str), ("prev", str)):
+            if field in entry and not isinstance(entry[field], kind):
+                del entry[field]
+        keys = entry.get("keys")
+        if not (isinstance(keys, list) and all(isinstance(k, str) for k in keys)):
+            entry["keys"] = []
+        if entry.get("event") == "taken_back":
+            words = entry.get("words")
+            if isinstance(words, list) and words and all(isinstance(w, str) for w in words):
+                taken_back.append(entry)
+        elif entry.get("event") == "abandon":
+            if isinstance(entry.get("symbols"), str) and entry["symbols"]:
+                shown = entry.get("shown")
+                if not (isinstance(shown, list) and all(isinstance(w, str) for w in shown)):
+                    entry["shown"] = []
+                abandons.append(entry)
+        elif (
+            isinstance(entry.get("word"), str)
+            and entry["word"]
+            and isinstance(entry.get("rank") or 0, int)
+        ):
+            entries.append(entry)
     entries.sort(key=lambda e: e["ts"])
     abandons.sort(key=lambda e: e["ts"])
     taken_back.sort(key=lambda e: e["ts"])
@@ -360,7 +384,6 @@ def main():
     if args.worst < 0:
         ap.error("--worst must not be negative")
 
-    entries, abandons, taken_back = load(args.log)
     if args.now:
         end = time.time() * 1000
         start = end - args.days * 86400 * 1000
@@ -372,6 +395,7 @@ def main():
             return time.mktime((y, m, d - days_back, 0, 0, 0, 0, 0, -1)) * 1000
 
         end, start, earlier = midnight(0), midnight(args.days), midnight(2 * args.days)
+    entries, abandons, taken_back = load(log_files(args.log, earlier))
     now = [e for e in entries if start <= e["ts"] < end]
     before = [e for e in entries if earlier <= e["ts"] < start]
     gave_up = [a for a in abandons if start <= a["ts"] < end]
@@ -380,7 +404,7 @@ def main():
         return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000))
 
     print(f"# 打字紀錄報告（{day(start)} → {day(end)}）\n")
-    print(f"紀錄共 {len(entries)} 筆；這段期間 {len(now)} 筆，前一段 {len(before)} 筆。\n")
+    print(f"讀了 {len(entries)} 筆送出紀錄；這段期間 {len(now)} 筆，前一段 {len(before)} 筆。\n")
     if not now:
         print("這段期間沒有送出紀錄。\n")
         abandon_report(retries(gave_up, entries), now)

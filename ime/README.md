@@ -7,7 +7,9 @@ Two parts:
   (folder mode 0700, so only this user can connect). Logs to `server.log` in
   that folder. Personal counts: `data/personal/model.json`, or with sync on
   this machine's file in the shared folder (see below); each commit is
-  logged to `data/personal/ime_log.jsonl` (keys, rank, latency, the word), and
+  logged to `data/personal/ime_log.jsonl` (keys, rank, latency, the word; the
+  first line of a month moves the file holding the previous one to
+  `ime_log-YYYY-MM.jsonl`), and
   so is each word given up before commit (Esc, or every symbol deleted: the
   Zhuyin typed and the first page it showed), which is never learned. Both
   record the last 50 characters of the text they were ranked after. When
