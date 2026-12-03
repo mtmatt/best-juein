@@ -6,10 +6,11 @@ local midnight, so a daily run reports yesterday; --now ends at this moment),
 next to the N days before them: how often the first candidate was the word,
 how much of each word was typed (first symbol per character, mixed, or spelled
 out), keys per character, how words were picked, Backspace use, latency, the
-words that ranked worst, and the words given up before commit (Esc, or every
-symbol deleted), each with its retry (the next commit within a minute, if
-it starts with the same Zhuyin symbol) and the abandon rate of each way of
-typing, counting only abandons retried so. The report quotes typed words,
+words that ranked worst, the commits redone (another word typed the same
+right after: a wrong pick taken back), and the words given up before commit
+(Esc, or every symbol deleted), each with its retry (the next commit within
+a minute, if it starts with the same Zhuyin symbol) and the abandon rate of
+each way of typing, counting only abandons retried so. The report quotes typed words,
 so keep its output private (results/ is not tracked).
 
 With --replay, the commits and abandoned words logged with their context
@@ -45,6 +46,9 @@ PICK_KEYS = set("!@#$%^&*(")
 MOVE_KEYS = {"⇥", "⇤", "↓", "↑"}
 PAGE_KEYS = {"→", "←"}
 RETRY_MS = 60_000  # an abandoned word's retry: the next commit within a minute
+# A commit counts as redone when the next one, within this time, has the same
+# Zhuyin but another word.
+REDO_MS = 30_000
 HOW = {"esc": "Esc", "backspace": "退格刪光", "clear": "Shift+⌫"}
 SHOWN_ABANDONS = 20  # latest abandoned words listed
 
@@ -199,8 +203,20 @@ def moved_highlight(keys):
     return False
 
 
-def summary(entries):
-    """Display rows {metric: value}, and a Counter of how words were picked."""
+def redone(entries):
+    """[(commit, the commit that replaced it)]: the next commit came within
+    REDO_MS with the same Zhuyin but another word, so the first was a wrong
+    pick taken back in the app (entries oldest first)."""
+    return [
+        (a, b) for a, b in zip(entries, entries[1:])
+        if b["ts"] - a["ts"] <= REDO_MS and a.get("symbols") and a["symbols"] == b.get("symbols")
+        and a["word"] != b["word"]
+    ]
+
+
+def summary(entries, wrong):
+    """Display rows {metric: value}, and a Counter of how words were picked.
+    `wrong`: ids of the commits redone (see redone), over the whole log."""
     n = len(entries)
     ranks = [e.get("rank") or 0 for e in entries]
     styles = collections.Counter(style(e) for e in entries)
@@ -219,9 +235,13 @@ def summary(entries):
             picks["移動後 Enter" if moved_highlight(k) else "直接 Enter"] += 1
         else:
             picks["其他（標點或英文送出）"] += 1
+    kept = [r for e, r in zip(entries, ranks) if id(e) not in wrong]
     rows = {
         "送出次數": n,
         "首選命中": pct(sum(r == 1 for r in ranks), n),
+        # A redone commit is left out: the retyped word is the one that counts.
+        "首選命中（扣掉誤送出）": pct(sum(r == 1 for r in kept), len(kept)),
+        "誤送出後重打": n - len(kept),
         "前三名": pct(sum(1 <= r <= 3 for r in ranks), n),
         "第一頁外": pct(sum(r > PAGE for r in ranks), n),
         "首碼": pct(styles["首碼"], n),
@@ -349,7 +369,11 @@ def main():
         print("這段期間沒有送出紀錄。\n")
         abandon_report(retries(gave_up, entries), now)
         return
-    (rows_now, picks), (rows_before, _) = summary(now), summary(before)
+    # Paired over the whole log, so a pair across a window's edge counts in
+    # the window of its wrong commit.
+    all_redos = redone(entries)
+    wrong = {id(a) for a, _ in all_redos}
+    (rows_now, picks), (rows_before, _) = summary(now, wrong), summary(before, wrong)
     print(table(rows_now, rows_before) + "\n")
 
     print("## 選字方式\n")
@@ -357,6 +381,22 @@ def main():
         print(f"- {how}：{count}（{pct(count, len(now))}）")
     print()
 
+    in_now = {id(e) for e in now}
+    redos = [(a, b) for a, b in all_redos if id(a) in in_now]
+    print("## 誤送出後重打\n")
+    if redos:
+        print(f"{REDO_MS // 1000} 秒內用同一串注音改送出別的詞，前一次當作選錯（不算進「扣掉誤送出」的首選命中）：\n")
+        print("| 注音 | 先送出 | 名次 | 改送出 | 名次 | 間隔 |")
+        print("| --- | --- | --- | --- | --- | --- |")
+        for a, b in redos:
+            gap = round((b["ts"] - a["ts"]) / 1000)
+            print(
+                f"| {a['symbols']} | {a['word']} | {a.get('rank') or '–'} "
+                f"| {b['word']} | {b.get('rank') or '–'} | {gap} 秒 |"
+            )
+    else:
+        print("沒有。")
+    print()
     abandon_report(retries(gave_up, entries), now)
     if args.replay:
         replay_report(now, retries(gave_up, entries), args.worst)
